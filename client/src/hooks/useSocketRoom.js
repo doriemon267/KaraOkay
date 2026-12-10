@@ -19,6 +19,8 @@ import { getGuestId } from '../sockets/guestId';
  * 3. **queueRevision is compared, not trusted.** Every queue broadcast carries
  *    the revision counter; if an incoming one is older than what we hold (a
  *    reordered frame from a slow socket), it is dropped.
+ * 4. **The effect never leaves the room on cleanup.** See the note there — it is
+ *    the single most important line in this file.
  */
 
 const initialState = {
@@ -272,14 +274,25 @@ export default function useSocketRoom({
 
     return () => {
       clearInterval(heartbeatRef.current);
-      // `off`, not `removeAllListeners`, and only the listeners this effect
-      // added. A blanket wipe here would strip handlers the other surface of a
-      // shared socket still relies on.
+      // `off`, not `removeListener`, and only the listeners this effect added.
+      // A blanket wipe here would strip handlers the other surface of a shared
+      // socket still relies on.
       socket.off('connect', onConnect);
       socket.off('reconnect', onReconnect);
       socket.off('disconnect', onDisconnect);
       socket.off('connect_error', onConnectError);
-      socket.emit(CLIENT_EVENTS.ROOM_LEAVE, {});
+
+      // Deliberately NOT emitting `room:leave` here.
+      //
+      // This cleanup runs on every re-run of the effect, and React StrictMode
+      // runs effects twice on mount in development. Leaving the room from here
+      // detached the socket from its channel and then never re-joined it, since
+      // the socket stayed connected and so no new `connect` event fired to
+      // trigger the join above. The screen looked live while hearing nothing —
+      // the "I have to refresh to see the queue" symptom exactly.
+      //
+      // An explicit leave belongs to whoever navigates away; a dropped
+      // transport is handled by the server's own disconnect handler.
       [
         SERVER_EVENTS.ROOM_STATE,
         SERVER_EVENTS.QUEUE_UPDATED,
