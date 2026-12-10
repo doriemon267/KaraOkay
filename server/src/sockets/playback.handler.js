@@ -70,7 +70,7 @@ const handlePlay = guard(
 
     const started = await startNextIfIdle(socket, room.joinCode);
     if (!started) throw socketError(ERR.NOTHING_QUEUED, 'The queue is empty');
-    return ok(ack, spent);
+    return ok(ack, { nowPlaying: started.nowPlaying, item: started.item });
   },
   { label: 'playback:play' }
 );
