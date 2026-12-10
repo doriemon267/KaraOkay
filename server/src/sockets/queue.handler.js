@@ -13,30 +13,26 @@
  * the queue it holds is stale without diffing every item.
  */
 
-const Room = require('../models/Room');
 const QueueItem = require('../models/QueueItem');
 const Song = require('../models/Song');
-const { ROOM_STATUS, SONG_SOURCE } = require('../config/constants');
+const { ROOM_STATUS, SONG_SOURCE, DEFAULT_MELODY_TRACK } = require('../config/constants');
 const env = require('../config/env');
 const { CLIENT_EVENTS, SERVER_EVENTS, channels } = require('./events');
 const roomStore = require('./roomStore');
 const roomCache = require('./roomCache');
 const {
-  sessionFor,
   buildSnapshot,
   broadcastQueue,
-  broadcastState,
   ioOf,
 } = require('./rooms.handler');
 const { serializeQueueItem, serializeNowPlaying } = require('./serializers');
 const { ERR, ok, socketError, guard } = require('./ack');
-const { DEFAULT_MELODY_TRACK } = require('../config/constants');
 
 // ── Shared lookups ─────────────────────────────────────────────────────────
 
 /** The room + session for a socket, or a coded error. Used by every handler. */
 const contextFor = async (socket, { requireHost = false } = {}) => {
-  const session = sessionFor(socket);
+  const session = roomStore.get(socket.id);
   if (!session) throw socketError(ERR.NOT_IN_ROOM, 'Join a room first');
 
   const room = await roomCache.load(session.joinCode, { requireHostToken: requireHost });
@@ -200,9 +196,7 @@ const handleQueueAdd = guard(
 
     await syncRoomQueue(room);
 
-    const snapshot = await buildSnapshot(room.joinCode);
     const serialized = serializeQueueItem(item);
-
     ok(ack, { item: serialized, requiresApproval, queueRevision: room.queueRevision });
 
     ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.QUEUE_ITEM_ADDED, {
@@ -210,15 +204,24 @@ const handleQueueAdd = guard(
       requiresApproval,
       by: session.nickname || null,
     });
-    await broadcastQueue(ioOf(socket), room.joinCode, { reason: 'add' });
 
     // First song of the night: nothing is playing, so start it immediately
     // unless it is sitting in the approval hold.
+    //
+    // Order matters. `startNextIfIdle` promotes this item to `playing` and
+    // broadcasts its own queue frame, but that frame is built from the mirror
+    // as it stood before the promotion. Re-broadcasting afterwards is what
+    // makes the host's "up next" list agree with the database on the very
+    // first add — otherwise the TV shows an empty queue until something else
+    // happens to trigger a broadcast.
     if (!requiresApproval && room.nowPlaying?.status !== 'playing') {
       await startNextIfIdle(socket, room.joinCode);
+      await broadcastQueue(ioOf(socket), room.joinCode, { reason: 'add-start' });
+    } else {
+      await broadcastQueue(ioOf(socket), room.joinCode, { reason: 'add' });
     }
 
-    return snapshot;
+    return buildSnapshot(room.joinCode);
   },
   { label: 'queue:add' }
 );
@@ -268,6 +271,7 @@ const handleQueueRemove = guard(
       await room.save();
       roomCache.invalidate(room.joinCode);
       await startNextIfIdle(socket, room.joinCode);
+      await broadcastQueue(ioOf(socket), room.joinCode, { reason: 'remove-advance' });
     } else {
       await broadcastQueue(ioOf(socket), room.joinCode, { reason: 'remove' });
     }
@@ -312,8 +316,7 @@ const handleQueueReorder = guard(
     await syncRoomQueue(room);
     ok(ack, { queueRevision: room.queueRevision });
     await broadcastQueue(ioOf(socket), room.joinCode, { reason: 'reorder' });
-    const snapshot = await buildSnapshot(room.joinCode);
-    return snapshot;
+    return buildSnapshot(room.joinCode);
   },
   { label: 'queue:reorder' }
 );
@@ -321,7 +324,7 @@ const handleQueueReorder = guard(
 /** `queue:clear` — host-only, and it spares the song currently on stage. */
 const handleQueueClear = guard(
   async (socket, { ack }) => {
-    const { room, session } = await contextFor(socket, { requireHost: true });
+    const { room } = await contextFor(socket, { requireHost: true });
 
     const result = await QueueItem.updateMany(
       { room: room._id, status: 'pending' },
@@ -339,7 +342,7 @@ const handleQueueClear = guard(
 const handleQueueApprove = guard(
   async (socket, { ack, args }) => {
     const { queueItemId, approve = true } = args[0] || {};
-    const { room, session } = await contextFor(socket, { requireHost: true });
+    const { room } = await contextFor(socket, { requireHost: true });
     if (!queueItemId) throw socketError(ERR.BAD_ARGUMENT, 'queueItemId is required');
 
     const item = await QueueItem.findOne({ _id: queueItemId, room: room._id, status: 'pending' });
@@ -357,8 +360,10 @@ const handleQueueApprove = guard(
     await syncRoomQueue(room);
     ok(ack, { item: serializeQueueItem(item), queueRevision: room.queueRevision });
 
+    if (approve) {
+      await startNextIfIdle(socket, room.joinCode);
+    }
     await broadcastQueue(ioOf(socket), room.joinCode, { reason: 'approve' });
-    if (approve) await startNextIfIdle(socket, room.joinCode);
   },
   { label: 'queue:approve' }
 );
@@ -367,8 +372,8 @@ const handleQueueApprove = guard(
  * Advances the queue when nothing is on stage: picks the lowest-position
  * approved pending item, marks it playing, and tells the room.
  *
- * Called from queue:add, playback:next, and song:ended, so all three paths
- * share one definition of "what plays next".
+ * Called from queue:add, playback:next, song:ended and queue:approve, so all
+ * four paths share one definition of "what plays next".
  */
 const startNextIfIdle = async (socket, joinCode) => {
   const room = await roomCache.load(joinCode);
@@ -377,8 +382,7 @@ const startNextIfIdle = async (socket, joinCode) => {
   // Never stack two songs: if something is already playing, do nothing.
   if (room.nowPlaying?.status === 'playing') return null;
 
-  const QueueItem_ = QueueItem;
-  const next = await QueueItem_.findOne({
+  const next = await QueueItem.findOne({
     room: room._id,
     status: 'pending',
     approved: true,
@@ -402,14 +406,12 @@ const startNextIfIdle = async (socket, joinCode) => {
     return null;
   }
 
-  const started = await beginPlayback(socket, room, next);
-  return started;
+  return beginPlayback(socket, room, next);
 };
 
 /** Marks an item playing in Mongo and mirrors it onto Room.nowPlaying. */
 const beginPlayback = async (socket, room, item) => {
-  const Song_ = Song;
-  const song = await Song_.findById(item.song).lean();
+  const song = await Song.findById(item.song).lean();
 
   await item.markPlaying({});
   // A song's own playback hints win over the room defaults.
@@ -449,7 +451,7 @@ const beginPlayback = async (socket, room, item) => {
   // Play count feeds the "popular" sort, and it is the host that actually
   // started the song — so it is counted here rather than at queue time.
   if (song) {
-    await Song_.bumpPlayCount(song._id).catch(() => {});
+    await Song.bumpPlayCount(song._id).catch(() => {});
   }
 
   return payload;
@@ -459,11 +461,11 @@ const beginPlayback = async (socket, room, item) => {
 
 const resolveSong = async (payload) => {
   if (payload.songId) {
-    const song = await Song.findOne({ _id: payload.songId, isActive: true });
-    return song || null;
+    return Song.findOne({ _id: payload.songId, isActive: true });
   }
   if (payload.youtubeVideoId) {
-    // A YouTube row may not exist yet; Phase 3 creates it on first queue.
+    // A YouTube row may not exist yet; it is created on first queue, so the
+    // same video added twice reuses one record instead of duplicating it.
     const existing = await Song.findByVideoId(payload.youtubeVideoId);
     if (existing) return existing;
 
