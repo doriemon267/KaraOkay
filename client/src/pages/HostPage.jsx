@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useCallback, useState } from 'react';
 import { Link as RouterLink, useParams } from 'react-router-dom';
 import { Alert, Box, Chip, Stack, Tooltip, Typography } from '@mui/material';
 import { QRCodeSVG } from 'qrcode.react';
@@ -13,6 +13,7 @@ import { RoomProvider } from '../context/RoomContext';
 import { Status } from '../context/connectionStatus';
 import ConnectionBadge from '../components/ConnectionBadge';
 import NowPlayingPanel from '../components/NowPlayingPanel';
+import YoutubeStage from '../components/YoutubeStage';
 import QueueList from '../components/QueueList';
 import { getHostToken } from '../sockets/guestId';
 
@@ -44,6 +45,35 @@ export default function HostPage() {
     () => queue.filter((q) => q.status === 'pending').length,
     [queue]
   );
+
+  /** The song on stage, straight off the queue rather than a second source. */
+  const currentSong = useMemo(
+    () => nowPlaying?.song || queue.find((q) => q.status === 'playing') || null,
+    [nowPlaying, queue]
+  );
+
+  const isPlaying = nowPlaying?.status === 'playing';
+
+  /**
+   * Auto-advance. The player reaching the end is the only thing allowed to
+   * report this, and it reports against the queue item that just played — a
+   * late `ended` from a song already superseded is ignored by the server.
+   */
+  const handleSongEnded = useCallback(() => {
+    const finishedId = currentSong?.id || nowPlaying?.queueItemId;
+    if (!finishedId) return;
+    room.actions.songEnded(finishedId).catch(() => {
+      /* the hook surfaces the reason; a failed end must not break the stage */
+    });
+  }, [currentSong?.id, nowPlaying?.queueItemId, room.actions]);
+
+  /**
+   * A video that refuses to embed is a dead end on the TV, so the stage asks
+   * the server to move on instead of leaving the room staring at an error.
+   */
+  const handleVideoError = useCallback(() => {
+    handleSongEnded();
+  }, [handleSongEnded]);
 
   return (
     <RoomProvider value={room}>
@@ -112,24 +142,42 @@ export default function HostPage() {
           }}
         >
           <Box sx={{ flex: { xs: '1 1 100%', lg: '1 1 62%' }, minWidth: 0 }}>
-            <NowPlayingPanel nowPlaying={nowPlaying} queue={queue} maxUpNext={5} />
+            {/* Engine A — the YouTube player, and the only thing in the app that
+                makes sound. Engine B (MIDI/KAR, Phase 4) will mount here too; the
+                current song's `engine` decides which one renders. */}
+            {currentSong?.engine === 'youtube' && currentSong?.youtubeVideoId ? (
+              <YoutubeStage
+                key={currentSong.id}
+                videoId={currentSong.youtubeVideoId}
+                shouldPlay={isPlaying}
+                volume={nowPlaying?.masterVolume ?? 1}
+                title={currentSong.title}
+                singerName={currentSong.singerName}
+                durationSec={currentSong.durationSec}
+                onEnded={handleSongEnded}
+                onError={handleVideoError}
+              />
+            ) : (
+              <Box
+                sx={{
+                  mb: 3,
+                  px: 2,
+                  py: 1.5,
+                  borderRadius: tokens.radius.md,
+                  border: `1px dashed ${tokens.color.border}`,
+                  color: tokens.color.textDim,
+                }}
+              >
+                <Typography variant="caption">
+                  {currentSong
+                    ? 'MIDI/KAR synthesizer and lyric wipe arrive in Phase 4 — queueing and playback state are live.'
+                    : 'The video stage appears here when a YouTube song starts.'}
+                </Typography>
+              </Box>
+            )}
 
-            {/* The player itself mounts here in Phase 3 (YouTube) and Phase 4
-                (MIDI/KAR + lyric wipe). Until then the stage is honest about it. */}
-            <Box
-              sx={{
-                mt: 3,
-                px: 2,
-                py: 1.5,
-                borderRadius: tokens.radius.md,
-                border: `1px dashed ${tokens.color.border}`,
-                color: tokens.color.textDim,
-              }}
-            >
-              <Typography variant="caption">
-                Video and audio stage: YouTube player in Phase 3, MIDI/KAR synthesizer and
-                lyric wipe in Phase 4. Queueing and playback state are already live.
-              </Typography>
+            <Box sx={{ mt: 3 }}>
+              <NowPlayingPanel nowPlaying={nowPlaying} queue={queue} maxUpNext={5} />
             </Box>
           </Box>
 

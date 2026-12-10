@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useParams, useSearchParams } from 'react-router-dom';
 import {
   Alert,
   Box,
@@ -27,26 +28,30 @@ import QueueMusicIcon from '@mui/icons-material/QueueMusic';
 import LockIcon from '@mui/icons-material/Lock';
 import LockOpenIcon from '@mui/icons-material/LockOpen';
 import GraphicEqIcon from '@mui/icons-material/GraphicEq';
+import YouTubeIcon from '@mui/icons-material/YouTube';
 
 import { songsApi } from '../api/http';
 import { publicAppUrl } from '../utils/urls';
 import tokens from '../styles/tokens';
 import useSocketRoom from '../hooks/useSocketRoom';
+import useYoutubeSearch from '../hooks/useYoutubeSearch';
 import { RoomProvider } from '../context/RoomContext';
 import { Status } from '../context/connectionStatus';
 import { ConnectionStrip } from '../components/ConnectionBadge';
 import QueueList from '../components/QueueList';
 import NowPlayingPanel from '../components/NowPlayingPanel';
+import YoutubeSearchPanel from '../components/YoutubeSearchPanel';
 import { REACTIONS, TRANSPOSE_RANGE, TEMPO_RANGE } from '../sockets/events';
 import { getStoredNickname, setStoredNickname, getHostToken } from '../sockets/guestId';
 
 /**
- * Mobile remote — Phase 2.
+ * Mobile remote — Phase 2 + 3.
  *
- * Three jobs, in priority order:
+ * Four jobs, in priority order:
  *   1. Get a song into the queue with as few taps as possible.
  *   2. Show the guest what is happening, without making them refresh.
  *   3. Give the host the controls they need from their pocket.
+ *   4. Let a guest search YouTube when the songbook does not have the song.
  *
  * The socket owns the queue; nothing here caches it locally beyond what the
  * hook already provides, so a phone can sleep and wake up correct.
@@ -116,6 +121,12 @@ export default function RemotePage() {
         >
           <Tab value="songbook" label="Songbook" icon={<SearchIcon sx={{ fontSize: 16 }} />} iconPosition="start" />
           <Tab
+            value="youtube"
+            label="YouTube"
+            icon={<YouTubeIcon sx={{ fontSize: 16 }} />}
+            iconPosition="start"
+          />
+          <Tab
             value="queue"
             label={`Queue${queue.filter((q) => q.status !== 'played').length ? ` (${queue.filter((q) => q.status === 'pending' || q.status === 'playing').length})` : ''}`}
             icon={<QueueMusicIcon sx={{ fontSize: 16 }} />}
@@ -132,6 +143,16 @@ export default function RemotePage() {
               onNicknameChange={persistNickname}
               onQueue={actions.addToQueue}
               onError={room.clearMessages}
+            />
+          )}
+
+          {tab === 'youtube' && (
+            <YoutubeTab
+              ready={ready}
+              nickname={nickname}
+              onNicknameChange={persistNickname}
+              onQueue={actions.addToQueue}
+              enabled={roomData?.settings?.allowYouTubeSearch !== false}
             />
           )}
 
@@ -317,6 +338,86 @@ function SongbookTab({ ready, nickname, onNicknameChange, onQueue, onError }) {
           </Stack>
         </Box>
       ))}
+    </Stack>
+  );
+}
+
+/* ── YouTube ────────────────────────────────────────────────────────────── */
+
+function YoutubeTab({ ready, nickname, onNicknameChange, onQueue, enabled }) {
+  const yt = useYoutubeSearch({ enabled });
+  const [queued, setQueued] = useState({});
+  const [busyId, setBusyId] = useState(null);
+
+  /**
+   * Queueing a YouTube result sends the videoId rather than a songbook id.
+   * The server creates the Song row on first queue, so the same video added
+   * twice reuses one record instead of duplicating it. */
+  const add = async (video, { query } = {}) => {
+    setBusyId(video.videoId);
+    try {
+      await onQueue({
+        youtubeVideoId: video.videoId,
+        title: video.title,
+        artist: video.artist,
+        durationSec: video.durationSec,
+        singerName: nickname || 'Guest',
+        searchQuery: query,
+      });
+      setQueued((prev) => ({ ...prev, [video.videoId]: true }));
+      setTimeout(() => setQueued((prev) => ({ ...prev, [video.videoId]: false })), 2500);
+    } catch {
+      /* the hook surfaced it */
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <Stack spacing={2}>
+      <TextField
+        placeholder="Your name (shown on the TV)"
+        value={nickname}
+        onChange={(e) => onNicknameChange(e.target.value)}
+        size="small"
+        fullWidth
+        InputProps={{ startAdornment: <InputAdornment position="start">🎤</InputAdornment> }}
+        inputProps={{ maxLength: 24 }}
+      />
+
+      <TextField
+        placeholder="Song title, artist, or paste a YouTube link"
+        value={yt.query}
+        onChange={(e) => yt.setQuery(e.target.value)}
+        fullWidth
+        InputProps={{
+          startAdornment: (
+            <InputAdornment position="start">
+              <YouTubeIcon fontSize="small" sx={{ color: tokens.color.danger }} />
+            </InputAdornment>
+          ),
+        }}
+      />
+
+      <YoutubeSearchPanel
+        searching={yt.searching}
+        error={yt.error}
+        results={yt.results}
+        queryLabel={yt.queryLabel}
+        verbatim={yt.verbatim}
+        onQueue={add}
+        busyId={busyId}
+        queuedIds={queued}
+        query={yt.query}
+        enabled={enabled}
+        onRetry={() => yt.run(yt.query)}
+      />
+
+      {!ready && (
+        <Typography variant="caption" color="text.disabled">
+          Connecting to the room — you can browse, but queueing opens in a moment.
+        </Typography>
+      )}
     </Stack>
   );
 }

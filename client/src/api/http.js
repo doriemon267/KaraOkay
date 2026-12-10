@@ -76,7 +76,10 @@ export const roomsApi = {
 };
 
 export const youtubeApi = {
-  search: (q, limit = 12) => http.get('/api/youtube/search', { params: { q, limit } }),
+  search: (q, limit = 12, { raw = false } = {}) =>
+    http
+      .get('/api/youtube/search', { params: { q, limit, raw } })
+      .then((body) => ({ data: body.data, meta: body.meta || body.pagination || null })),
   parse: (url) => http.get('/api/youtube/parse', { params: { url } }),
   video: (videoId) => http.get(`/api/youtube/video/${videoId}`),
 };
@@ -84,7 +87,7 @@ export const youtubeApi = {
 export const soundfontsApi = {
   list: () => http.get('/api/soundfonts'),
   default: () => http.get('/api/soundfonts/default'),
-  setDefault: (id) => http.post(`/api/soundfonts/${id}/default`),
+  setDefault: (id) => http.get(`/api/soundfonts/${id}/default`),
 };
 
 export const uploadsApi = {
@@ -100,7 +103,7 @@ export const uploadsApi = {
       timeout: 60000, // a large bank over phone Wi-Fi is slow, not broken
       onUploadProgress: onProgress,
     });
-  },
+    },
 
   soundfont: (file, fields = {}, onProgress) => {
     const form = new FormData();
@@ -120,6 +123,7 @@ export const uploadsApi = {
     form.append('cover', file);
     return http.post('/api/uploads/cover', form, {
       headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 60000,
     });
   },
 };
