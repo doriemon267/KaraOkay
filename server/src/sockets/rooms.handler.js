@@ -255,11 +255,16 @@ const handleRoomLeave = guard(
 /**
  * Heartbeat. A phone in a pocket stops sending frames; without this the TV
  * would keep showing a "ghost" guest forever.
+ *
+ * A heartbeat that arrives before `room:join` has finished is answered as a
+ * no-op rather than refused. The client's timer starts as soon as the page
+ * opens, so on a slow first join the first tick genuinely can land first —
+ * and an error the user can do nothing about is worse than no error.
  */
 const handleHeartbeat = guard(
   async (socket, { ack }) => {
     const session = sessionFor(socket);
-    if (!session) throw socketError(ERR.NOT_IN_ROOM, 'Join a room first');
+    if (!session) return ok(ack, { serverTime: Date.now(), pending: true });
 
     const room = await roomCache.load(session.joinCode);
     if (room && session.guestId) {

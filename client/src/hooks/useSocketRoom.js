@@ -147,12 +147,19 @@ export default function useSocketRoom({
   const guestIdRef = useRef(getGuestId());
   const heartbeatRef = useRef(null);
   const nicknameRef = useRef(nickname);
+  // Mirrors `state.status` for the heartbeat timer, which is created once and
+  // would otherwise close over the status value it had at mount time.
+  const statusRef = useRef(state.status);
 
   // The nickname is read at join time and on heartbeat, so a guest renaming
   // themselves mid-session does not need to reconnect.
   useEffect(() => {
     nicknameRef.current = nickname;
   }, [nickname]);
+
+  useEffect(() => {
+    statusRef.current = state.status;
+  }, [state.status]);
 
   const code = useMemo(() => String(joinCode || '').trim().toUpperCase(), [joinCode]);
 
@@ -253,10 +260,14 @@ export default function useSocketRoom({
     if (socket.connected) join(socket);
     else socket.connect();
 
-    // Presence heartbeat. A phone in a pocket stops sending frames; without this
-    // the TV would show a guest who left an hour ago.
+    // Presence heartbeat. The guard on `joined` matters: the timer starts the
+    // moment the page opens, so without it the first tick can land before the
+    // join has been acknowledged and the server has no session to match it
+    // against — which surfaced as a red "Join a room first" in the console.
     heartbeatRef.current = setInterval(() => {
-      if (socket.connected) socket.emit(CLIENT_EVENTS.ROOM_HEARTBEAT, {});
+      if (socket.connected && statusRef.current === 'joined') {
+        socket.emit(CLIENT_EVENTS.ROOM_HEARTBEAT, {});
+      }
     }, 25000);
 
     return () => {
