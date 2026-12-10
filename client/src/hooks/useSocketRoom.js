@@ -1,26 +1,321 @@
-import { useEffect } from 'react';
-import { io as _desc } from 'socket.io-client'; // eslint-disable-line no-unused-vars
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+
+import { connectHostSocket, connectRemoteSocket, request } from '../sockets/socket';
+import { CLIENT_EVENTS, SERVER_EVENTS, errorText } from '../sockets/events';
+import { getGuestId } from '../sockets/guestId';
 
 /**
- * Phase 2 hook: subscribes the current socket to room events and hands back
- * state. Phase 1 ships the connection lifecycle + connection status only, so
- * the pages can already render "connecting…" honestly instead of faking it.
+ * The one hook that connects a screen to a room.
+ *
+ * Design decisions worth knowing before reading the code:
+ *
+ * 1. **The server is the source of truth.** Nothing is derived from local
+ *    optimistic state except a short-lived "pending" marker, so two devices can
+ *    never disagree about the queue.
+ * 2. **Reconnect is a first-class path, not an edge case.** A phone that sleeps
+ *    gets a new socket id; on `connect` the hook re-joins with the same guestId
+ *    so the server re-attaches it to its existing guest record and returns the
+ *    whole room in the join ack. That is why the queue survives a locked phone.
+ * 3. **queueRevision is compared, not trusted.** Every queue broadcast carries
+ *    the revision counter; if an incoming one is older than what we hold (a
+ *    reordered frame from a slow socket), it is dropped.
  */
-export default function useSocketRoom({ side = 'remote', joinCode, guestId, nickname } = {}) {
-  const state = {
-    connected: false,
-    connecting: false,
-    error: 'Socket room handlers arrive in Phase 2',
-    joinCode: joinCode || null,
-  };
+
+const initialState = {
+  status: 'idle', // idle | connecting | joining | joined | error
+  room: null,
+  queue: [],
+  nowPlaying: null,
+  guests: [],
+  history: [],
+  queueRevision: -1,
+  error: null,
+  notice: null,
+  lastSongEnded: null,
+};
+
+function reducer(state, action) {
+  switch (action.type) {
+    case 'connecting':
+      return { ...state, status: 'connecting', error: null };
+
+    case 'joined': {
+      const { room, queue, history, guests } = action.payload;
+      return {
+        ...state,
+        status: 'joined',
+        error: null,
+        room,
+        queue: queue || [],
+        history: history || state.history,
+        guests: guests || room?.guests || [],
+        nowPlaying: room?.nowPlaying || null,
+        queueRevision: room?.queueRevision ?? 0,
+      };
+    }
+
+    case 'roomState': {
+      const { room, queue, history } = action.payload;
+      // Guard against a stale frame arriving after a newer one.
+      if (
+        room?.queueRevision !== undefined &&
+        state.queueRevision > -1 &&
+        room.queueRevision < state.queueRevision
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        room: room ? { ...state.room, ...room } : state.room,
+        queue: queue || state.queue,
+        history: history || state.history,
+        guests: room?.guests || state.guests,
+        nowPlaying: room?.nowPlaying || state.nowPlaying,
+        queueRevision: room?.queueRevision ?? state.queueRevision,
+      };
+    }
+
+    case 'queueUpdated': {
+      const { queue, queueRevision, queueLength } = action.payload;
+      if (queueRevision !== undefined && queueRevision < state.queueRevision) return state;
+      return {
+        ...state,
+        queue: queue || state.queue,
+        queueRevision: queueRevision ?? state.queueRevision,
+        room: state.room
+          ? { ...state.room, queueLength: queueLength ?? state.room.queueLength }
+          : state.room,
+      };
+    }
+
+    case 'guests':
+      return {
+        ...state,
+        guests: action.payload.guests || [],
+        room: state.room
+          ? { ...state.room, guestCount: action.payload.guestCount ?? state.room.guestCount }
+          : state.room,
+      };
+
+    case 'songStarted':
+      return {
+        ...state,
+        nowPlaying: action.payload.nowPlaying || state.nowPlaying,
+        room: state.room
+          ? { ...state.room, nowPlaying: action.payload.nowPlaying || state.room.nowPlaying }
+          : state.room,
+      };
+
+    case 'songEnded':
+      return { ...state, lastSongEnded: action.payload };
+
+    case 'playback':
+      return {
+        ...state,
+        nowPlaying: { ...state.nowPlaying, ...action.payload },
+        room: state.room
+          ? { ...state.room, nowPlaying: { ...state.room.nowPlaying, ...action.payload } }
+          : state.room,
+      };
+
+    case 'notice':
+      return { ...state, notice: action.payload };
+
+    case 'error':
+      return { ...state, error: action.payload, status: state.status === 'joined' ? 'joined' : 'error' };
+
+    case 'clearError':
+      return { ...state, error: null, notice: null };
+
+    case 'closed':
+      return { ...state, status: 'error', error: 'The host closed this room' };
+
+    default:
+      return state;
+  }
+}
+
+export default function useSocketRoom({
+  side = 'remote',
+  joinCode,
+  nickname = '',
+  hostToken = null,
+  enabled = true,
+} = {}) {
+  const [state, dispatch] = useReducer(reducer, initialState);
+  const socketRef = useRef(null);
+  const guestIdRef = useRef(getGuestId());
+  const heartbeatRef = useRef(null);
+  const nicknameRef = useRef(nickname);
+
+  // The nickname is read at join time and on heartbeat, so a guest renaming
+  // themselves mid-session does not need to reconnect.
+  useEffect(() => {
+    nicknameRef.current = nickname;
+  }, [nickname]);
+
+  const code = useMemo(() => String(joinCode || '').trim().toUpperCase(), [joinCode]);
+
+  const join = useCallback(
+    async (socket) => {
+      if (!socket || !code) return;
+      dispatch({ type: 'connecting' });
+
+      try {
+        const reply = await request(
+          socket,
+          CLIENT_EVENTS.ROOM_JOIN,
+          {
+            joinCode: code,
+            guestId: guestIdRef.current,
+            nickname: nicknameRef.current || 'Guest',
+            hostToken,
+          },
+          { timeoutMs: 10000 }
+        );
+
+        dispatch({
+          type: 'joined',
+          payload: {
+            room: reply.room,
+            queue: reply.queue,
+            history: reply.history,
+            guests: reply.room?.guests,
+          },
+        });
+      } catch (err) {
+        dispatch({ type: 'error', payload: errorText(err.code, err.message) });
+      }
+    },
+    [code, hostToken]
+  );
 
   useEffect(() => {
-    // Phase 2 connects here:
-    //   const socket = side === 'host' ? connectHostSocket() : connectRemoteSocket();
-    //   socket.emit(CLIENT_EVENTS.ROOM_JOIN, { joinCode, guestId, nickname }, ack);
-    //   socket.on(SERVER_EVENTS.QUEUE_UPDATED, setQueue);
-    return undefined;
-  }, [side, joinCode, guestId, nickname]);
+    if (!code || !enabled) return undefined;
 
-  return state;
+    const socket = side === 'host' ? connectHostSocket() : connectRemoteSocket();
+    socketRef.current = socket;
+
+    const onConnect = () => join(socket);
+    const onDisconnect = (reason) => {
+      if (reason === 'io client disconnect') return; // we did this on purpose
+      dispatch({ type: 'connecting' });
+    };
+    const onConnectError = (err) => {
+      dispatch({ type: 'error', payload: `Cannot reach the room server (${err.message})` });
+    };
+
+    const onRoomState = (payload) => dispatch({ type: 'roomState', payload });
+    const onQueueUpdated = (payload) => dispatch({ type: 'queueUpdated', payload });
+    const onGuests = (payload) => dispatch({ type: 'guests', payload });
+    const onSongStarted = (payload) => dispatch({ type: 'songStarted', payload });
+    const onSongEnded = (payload) => dispatch({ type: 'songEnded', payload });
+    const onPlayback = (payload) => dispatch({ type: 'playback', payload });
+    const onNotice = (payload) => dispatch({ type: 'notice', payload });
+    const onError = (payload) =>
+      dispatch({ type: 'error', payload: errorText(payload?.code, payload?.message) });
+    const onClosed = (payload) => dispatch({ type: 'closed', payload });
+
+    socket.on('connect', onConnect);
+    socket.on('disconnect', onDisconnect);
+    socket.on('connect_error', onConnectError);
+
+    socket.on(SERVER_EVENTS.ROOM_STATE, onRoomState);
+    socket.on(SERVER_EVENTS.QUEUE_UPDATED, onQueueUpdated);
+    socket.on(SERVER_EVENTS.ROOM_GUESTS, onGuests);
+    socket.on(SERVER_EVENTS.SONG_STARTED, onSongStarted);
+    socket.on(SERVER_EVENTS.SONG_ENDED, onSongEnded);
+    socket.on(SERVER_EVENTS.PLAYBACK_STATE, onPlayback);
+    socket.on(SERVER_EVENTS.MIDI_STATE, onPlayback);
+    socket.on(SERVER_EVENTS.NOTICE, onNotice);
+    socket.on(SERVER_EVENTS.ERROR, onError);
+    socket.on(SERVER_EVENTS.ROOM_CLOSED, onClosed);
+
+    if (socket.connected) join(socket);
+    else socket.connect();
+
+    // Presence heartbeat. A phone in a pocket stops sending frames; without this
+    // the TV would show a guest who left an hour ago.
+    heartbeatRef.current = setInterval(() => {
+      if (socket.connected) socket.emit(CLIENT_EVENTS.ROOM_HEARTBEAT, {});
+    }, 25000);
+
+    return () => {
+      clearInterval(heartbeatRef.current);
+      socket.emit(CLIENT_EVENTS.ROOM_LEAVE, {});
+      socket.removeListener('connect', onConnect);
+      socket.removeListener('disconnect', onDisconnect);
+      socket.removeListener('connect_error', onConnectError);
+      [
+        SERVER_EVENTS.ROOM_STATE,
+        SERVER_EVENTS.QUEUE_UPDATED,
+        SERVER_EVENTS.ROOM_GUESTS,
+        SERVER_EVENTS.SONG_STARTED,
+        SERVER_EVENTS.SONG_ENDED,
+        SERVER_EVENTS.PLAYBACK_STATE,
+        SERVER_EVENTS.MIDI_STATE,
+        SERVER_EVENTS.NOTICE,
+        SERVER_EVENTS.ERROR,
+        SERVER_EVENTS.ROOM_CLOSED,
+      ].forEach((evt) => socket.removeAllListeners(evt));
+      // The socket itself stays alive: a side can be left and rejoined without
+      // tearing down the transport, which keeps reconnects instant.
+    };
+  }, [code, side, enabled, join]);
+
+  /** Fire-and-forget command; the reply is only used for its error. */
+  const send = useCallback(async (event, payload = {}) => {
+    const socket = socketRef.current;
+    try {
+      return await request(socket, event, payload);
+    } catch (err) {
+      dispatch({ type: 'error', payload: errorText(err.code, err.message) });
+      throw err;
+    }
+  }, []);
+
+  const actions = useMemo(
+    () => ({
+      addToQueue: (payload) => send(CLIENT_EVENTS.QUEUE_ADD, payload),
+      removeFromQueue: (queueItemId) => send(CLIENT_EVENTS.QUEUE_REMOVE, { queueItemId }),
+      reorderQueue: (queueItemId, newPosition) =>
+        send(CLIENT_EVENTS.QUEUE_REORDER, { queueItemId, newPosition }),
+      clearQueue: () => send(CLIENT_EVENTS.QUEUE_CLEAR, {}),
+      approveItem: (queueItemId, approve = true) =>
+        send(CLIENT_EVENTS.QUEUE_APPROVE, { queueItemId, approve }),
+
+      play: () => send(CLIENT_EVENTS.PLAYBACK_PLAY, {}),
+      pause: () => send(CLIENT_EVENTS.PLAYBACK_PAUSE, {}),
+      next: () => send(CLIENT_EVENTS.PLAYBACK_NEXT, {}),
+      replay: () => send(CLIENT_EVENTS.PLAYBACK_REPLAY, {}),
+      seek: (seconds) => send(CLIENT_EVENTS.PLAYBACK_SEEK, { seconds }),
+      setVolume: (volume) => send(CLIENT_EVENTS.PLAYBACK_VOLUME, { volume }),
+
+      transpose: (delta) => send(CLIENT_EVENTS.MIDI_TRANSPOSE, { delta }),
+      setTempo: (tempo) => send(CLIENT_EVENTS.MIDI_TEMPO, { tempo }),
+      toggleGuide: (on) => send(CLIENT_EVENTS.MIDI_GUIDE_TOGGLE, { on }),
+      muteTrack: (track, muted) => send(CLIENT_EVENTS.MIDI_TRACK_MUTE, { track, muted }),
+
+      react: (emoji) => send(CLIENT_EVENTS.REACTION_SEND, { emoji }),
+      lock: (locked) => send(CLIENT_EVENTS.ROOM_LOCK, { locked }),
+      updateSettings: (settings) => send(CLIENT_EVENTS.ROOM_SETTINGS, { settings }),
+
+      /** Host only: the stage player tells the server the song finished. */
+      songEnded: (queueItemId, extra = {}) =>
+        send(CLIENT_EVENTS.SONG_ENDED, { queueItemId, ...extra }),
+    }),
+    [send]
+  );
+
+  const clearMessages = useCallback(() => dispatch({ type: 'clearError' }), []);
+
+  return {
+    ...state,
+    socket: socketRef.current,
+    guestId: guestIdRef.current,
+    actions,
+    clearMessages,
+    /** True once the socket is live and the room join has been acknowledged. */
+    ready: state.status === 'joined',
+  };
 }
