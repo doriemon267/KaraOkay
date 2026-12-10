@@ -87,7 +87,7 @@ export const youtubeApi = {
 export const soundfontsApi = {
   list: () => http.get('/api/soundfonts'),
   default: () => http.get('/api/soundfonts/default'),
-  setDefault: (id) => http.get(`/api/soundfonts/${id}/default`),
+  setDefault: (id) => http.post(`/api/soundfonts/${id}/default`),
 };
 
 export const uploadsApi = {
@@ -103,7 +103,7 @@ export const uploadsApi = {
       timeout: 60000, // a large bank over phone Wi-Fi is slow, not broken
       onUploadProgress: onProgress,
     });
-    },
+  },
 
   soundfont: (file, fields = {}, onProgress) => {
     const form = new FormData();
@@ -123,7 +123,6 @@ export const uploadsApi = {
     form.append('cover', file);
     return http.post('/api/uploads/cover', form, {
       headers: { 'Content-Type': 'multipart/form-data' },
-      timeout: 60000,
     });
   },
 };
