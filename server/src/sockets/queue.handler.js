@@ -110,8 +110,8 @@ const renumberItems = async (roomId) => {
 
 /**
  * `queue:add` — the event behind every phone's "+ Queue" button.
- * Accepts either a songbook `songId` or a raw YouTube `videoId` (Phase 3 will
- * use the latter); the singer name is required so the TV can announce them.
+ * Accepts either a songbook `songId` or a raw YouTube `videoId`; the singer
+ * name is required so the TV can announce them.
  */
 const handleQueueAdd = guard(
   async (socket, { ack, args }) => {
@@ -148,6 +148,27 @@ const handleQueueAdd = guard(
 
     const song = await resolveSong(payload);
     if (!song) throw socketError(ERR.SONG_NOT_FOUND, 'That song is not in the songbook');
+
+    // Same song already waiting? Tell the guest rather than queueing it twice —
+    // two identical rows are the most common way a party queue looks broken.
+    // The currently-playing song is excluded: singing it again after it ends is
+    // a legitimate request, and that item is no longer `pending`.
+    const alreadyQueued = await QueueItem.findOne({
+      room: room._id,
+      song: song._id,
+      status: 'pending',
+    })
+      .select('_id singerName position')
+      .lean();
+
+    if (alreadyQueued && payload.allowDuplicate !== true) {
+      throw socketError(
+        ERR.ALREADY_QUEUED,
+        alreadyQueued.singerName
+          ? `"${song.title}" is already queued by ${alreadyQueued.singerName}`
+          : `"${song.title}" is already in the queue`
+      );
+    }
 
     const position = await QueueItem.nextPosition(room._id);
     const requiresApproval = !session.isHost && Boolean(room.settings?.requireApproval);
