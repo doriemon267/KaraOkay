@@ -432,7 +432,11 @@ function ControlsTab({ room, isHost }) {
     if (nowPlaying?.masterVolume !== undefined) setVolume(nowPlaying.masterVolume);
   }, [nowPlaying?.masterVolume]);
 
+  // `isMidi` gates the engine controls, not just their label: sending a
+  // transpose or tempo change while a YouTube video is on stage is rejected by
+  // the server, and a rejection the guest cannot act on is just noise.
   const isMidi = nowPlaying?.engine === 'midi';
+  const midiReady = ready && isMidi;
   const playing = nowPlaying?.status === 'playing';
 
   const run = (fn) => async (...args) => {
@@ -507,14 +511,13 @@ function ControlsTab({ room, isHost }) {
           <Typography variant="overline" color="text.secondary">
             Key &amp; tempo
           </Typography>
-          {!isMidi && (
-            <Chip size="small" variant="outlined" label="MIDI/KAR songs only" />
-          )}
+          {!isMidi && <Chip size="small" variant="outlined" label="MIDI/KAR songs only" />}
         </Stack>
 
         <Typography variant="caption" color="text.disabled" sx={{ display: 'block', mb: 2 }}>
-          The audio engine arrives in Phase 4 — these settings are recorded now and will
-          apply to the stage the moment it does.
+          {isMidi
+            ? 'Key shift and tempo apply live to the song on stage.'
+            : 'Load a MIDI/KAR song from the Songbook to unlock key and tempo.'}
         </Typography>
 
         <Stack spacing={2}>
@@ -522,26 +525,13 @@ function ControlsTab({ room, isHost }) {
             <Typography variant="body2" sx={{ width: 56 }}>
               Key
             </Typography>
-            <Button
-              size="small"
-              disabled={!ready}
-              onClick={run(actions.transpose)(-1)}
-              variant="outlined"
-            >
+            <Button size="small" disabled={!midiReady} onClick={run(actions.transpose)(-1)} variant="outlined">
               −
             </Button>
-            <Typography
-              variant="body2"
-              sx={{ width: 44, textAlign: 'center', fontWeight: 700 }}
-            >
-              {nowPlaying?.transpose > 0 ? `+${nowPlaying.transpose}` : nowPlaying?.transpose ?? 0}
+            <Typography variant="body2" sx={{ width: 44, textAlign: 'center', fontWeight: 700 }}>
+              {nowPlaying?.transpose > 0 ? `+${nowPlaying.transpose}` : (nowPlaying?.transpose ?? 0)}
             </Typography>
-            <Button
-              size="small"
-              disabled={!ready}
-              onClick={run(actions.transpose)(1)}
-              variant="outlined"
-            >
+            <Button size="small" disabled={!midiReady} onClick={run(actions.transpose)(1)} variant="outlined">
               +
             </Button>
             <Typography variant="caption" color="text.disabled">
@@ -559,7 +549,7 @@ function ControlsTab({ room, isHost }) {
               max={TEMPO_RANGE.max}
               step={TEMPO_RANGE.step}
               onChangeCommitted={(e, v) => run(actions.setTempo)(v)}
-              disabled={!ready}
+              disabled={!midiReady}
               sx={{ flex: 1, maxWidth: 200 }}
             />
             <Typography variant="caption" color="text.disabled">
@@ -574,7 +564,7 @@ function ControlsTab({ room, isHost }) {
             <Button
               size="small"
               variant={nowPlaying?.melodyGuideOn ? 'contained' : 'outlined'}
-              disabled={!ready}
+              disabled={!midiReady}
               onClick={run(actions.toggleGuide)(!nowPlaying?.melodyGuideOn)}
             >
               {nowPlaying?.melodyGuideOn ? 'Melody on' : 'Melody muted'}
