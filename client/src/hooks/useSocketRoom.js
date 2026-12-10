@@ -10,7 +10,7 @@ import { getGuestId } from '../sockets/guestId';
  * Design decisions worth knowing before reading the code:
  *
  * 1. **The server is the source of truth.** Nothing is derived from local
- *    optimistic state except a short-lived "pending" marker, so two devices can
+ *    optimistic state except a short-lived \"pending\" marker, so two devices can
  *    never disagree about the queue.
  * 2. **Reconnect is a first-class path, not an edge case.** A phone that sleeps
  *    gets a new socket id; on `connect` the hook re-joins with the same guestId
@@ -196,7 +196,25 @@ export default function useSocketRoom({
     const socket = side === 'host' ? connectHostSocket() : connectRemoteSocket();
     socketRef.current = socket;
 
-    const onConnect = () => join(socket);
+    /**
+     * Re-join on every connect, not just the first.
+     *
+     * When the server restarts, socket.io reconnects the transport on its own —
+     * but the server has no memory of which room this socket belonged to. Without
+     * a fresh `room:join` the screen stays *connected* while hearing nothing,
+     * which looks exactly like "the queue only updates when I refresh".
+     */
+    const onConnect = () => {
+      join(socket);
+    };
+
+    // Socket.IO fires this after a successful automatic reconnect; the join
+    // above already ran, so this exists to make the recovery visible in the
+    // console when something is being debugged.
+    const onReconnect = () => {
+      console.info('[socket] reconnected — rejoining room', code);
+    };
+
     const onDisconnect = (reason) => {
       if (reason === 'io client disconnect') return; // we did this on purpose
       dispatch({ type: 'connecting' });
@@ -217,6 +235,7 @@ export default function useSocketRoom({
     const onClosed = (payload) => dispatch({ type: 'closed', payload });
 
     socket.on('connect', onConnect);
+    socket.on('reconnect', onReconnect);
     socket.on('disconnect', onDisconnect);
     socket.on('connect_error', onConnectError);
 
@@ -242,10 +261,14 @@ export default function useSocketRoom({
 
     return () => {
       clearInterval(heartbeatRef.current);
+      // `off`, not `removeAllListeners`, and only the listeners this effect
+      // added. A blanket wipe here would strip handlers the other surface of a
+      // shared socket still relies on.
+      socket.off('connect', onConnect);
+      socket.off('reconnect', onReconnect);
+      socket.off('disconnect', onDisconnect);
+      socket.off('connect_error', onConnectError);
       socket.emit(CLIENT_EVENTS.ROOM_LEAVE, {});
-      socket.removeListener('connect', onConnect);
-      socket.removeListener('disconnect', onDisconnect);
-      socket.removeListener('connect_error', onConnectError);
       [
         SERVER_EVENTS.ROOM_STATE,
         SERVER_EVENTS.QUEUE_UPDATED,
@@ -257,7 +280,7 @@ export default function useSocketRoom({
         SERVER_EVENTS.NOTICE,
         SERVER_EVENTS.ERROR,
         SERVER_EVENTS.ROOM_CLOSED,
-      ].forEach((evt) => socket.removeAllListeners(evt));
+      ].forEach((evt) => socket.off(evt));
       // The socket itself stays alive: a side can be left and rejoined without
       // tearing down the transport, which keeps reconnects instant.
     };
