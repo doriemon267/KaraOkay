@@ -133,13 +133,19 @@ const handleRoomJoin = guard(
     }
 
     const ch = channels(code);
-    // A reconnect from the same phone must not leave the old socket in the room.
+
+    // A reconnect from the same phone must not leave the old socket in the
+    // room. The stale socket is found through the presence store rather than by
+    // looking it up on the namespace: `nsp.sockets` is a Map in socket.io v4,
+    // and calling `.get()` on it unconditionally is what used to throw
+    // "ioOf(...).sockets.get is not a function" and take the whole join down
+    // with it — so the host never entered its room and heard no broadcasts.
     const stale = roomStore.socketsInRoom(code).filter((id) => {
       const s = roomStore.get(id);
       return payload.guestId && s?.guestId === payload.guestId && id !== socket.id;
     });
     stale.forEach((id) => {
-      ioOf(socket).sockets.get(id)?.leave(ch.room);
+      leaveStaleSocket(socket, id, ch.room);
       roomStore.drop(id);
     });
 
@@ -203,6 +209,31 @@ const handleRoomJoin = guard(
   { label: 'room:join' }
 );
 
+/**
+ * Best-effort removal of a superseded socket from a room.
+ *
+ * Written defensively because the shape of this lookup differs between
+ * socket.io versions and because a failure here must never abort a join that
+ * has otherwise succeeded — the presence store, not the namespace, is what the
+ * app relies on for membership.
+ */
+function leaveStaleSocket(socket, socketId, roomChannel) {
+  try {
+    const nsp = ioOf(socket);
+    const lookup = nsp?.sockets;
+
+    if (lookup && typeof lookup.get === 'function') {
+      lookup.get(socketId)?.leave(roomChannel);
+      return;
+    }
+    if (lookup && typeof lookup === 'object' && lookup[socketId]) {
+      lookup[socketId].leave(roomChannel);
+    }
+  } catch (err) {
+    console.warn('[socket] could not detach a replaced socket:', err.message);
+  }
+}
+
 /** Explicit leave — keeps presence honest when the client navigates away. */
 const handleRoomLeave = guard(
   async (socket, { ack }) => {
@@ -245,8 +276,7 @@ const handleHeartbeat = guard(
 
 /** Verified against the stored token; input is never trusted for authority. */
 const verifyHostToken = async (joinCode, token) => {
-  const Room_ = Room;
-  const room = await Room_.findOne({ joinCode, status: { $in: ['open', 'locked'] } }).select(
+  const room = await Room.findOne({ joinCode, status: { $in: ['open', 'locked'] } }).select(
     '+hostToken'
   );
   if (!room || !room.hostToken) return false;
@@ -269,6 +299,7 @@ module.exports = {
   reconcilePresence,
   verifyHostToken,
   ioOf,
+  leaveStaleSocket,
   handleRoomJoin,
   handleRoomLeave,
   handleHeartbeat,
