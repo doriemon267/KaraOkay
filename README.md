@@ -157,3 +157,4 @@ docker-compose up
    `trackOverrides`) so the Phase 4 engine can mute the lead melody without re-parsing.
 6. **Songs are soft-deleted** (`isActive`) so a deleted song in an existing queue doesn't 500 the
    host screen mid-party.
+# KaraOkay
