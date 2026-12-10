@@ -1,0 +1,59 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: karaoke-mongo
+    restart: unless-stopped
+    ports:
+      - '27017:27017'
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ['CMD', 'mongosh', '--eval', "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  server:
+    build:
+      context: ./server
+    container_name: karaoke-server
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      PORT: 5000
+      MONGODB_URI: mongodb://mongo:27017/karaoke
+      CLIENT_ORIGIN: http://localhost:5173
+      PUBLIC_CLIENT_URL: http://localhost:5173
+      JWT_SECRET: local-dev-secret-change-me
+    ports:
+      - '5000:5000'
+    volumes:
+      - ./server:/app
+      - /app/node_modules
+      - midi-uploads:/app/uploads
+    command: npm run dev
+
+  client:
+    build:
+      context: ./client
+    container_name: karaoke-client
+    restart: unless-stopped
+    depends_on:
+      - server
+    environment:
+      VITE_API_URL: http://localhost:5000
+      VITE_SOCKET_URL: http://localhost:5000
+      VITE_PUBLIC_APP_URL: http://localhost:5173
+    ports:
+      - '5173:5173'
+    volumes:
+      - ./client:/app
+      - /app/node_modules
+    command: npm run dev -- --host
+
+volumes:
+  mongo-data:
+  midi-uploads:

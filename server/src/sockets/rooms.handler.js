@@ -1,0 +1,281 @@
+'use strict';
+
+/**
+ * Room lifecycle: join, leave, presence, and the broadcast helpers every other
+ * handler uses.
+ */
+
+const Room = require('../models/Room');
+const { ROOM_STATUS } = require('../config/constants');
+const env = require('../config/env');
+const { CLIENT_EVENTS, SERVER_EVENTS, channels } = require('./events');
+const roomStore = require('./roomStore');
+const roomCache = require('./roomCache');
+const { serializeRoomState, serializeGuest } = require('./serializers');
+const { ERR, ok, fail, socketError, guard } = require('./ack');
+
+/** The session a socket holds once it has joined a room. */
+const sessionFor = (socket) => roomStore.get(socket.id);
+
+/**
+ * Loads the room + queue and returns the full snapshot. Every broadcast path
+ * funnels through here so what the TV and the phones see is byte-identical.
+ */
+const buildSnapshot = async (joinCode, { includeHistory = false } = {}) => {
+  const room = await roomCache.load(joinCode);
+  if (!room) return null;
+
+  const QueueItem = require('../models/QueueItem');
+  const items = await QueueItem.pendingForRoom(room._id);
+  return serializeRoomState(room, { queue: items, includeHistory });
+};
+
+/** Emits the snapshot to the whole room (TV + every phone). */
+const broadcastState = async (io, joinCode, extra = {}) => {
+  const snapshot = await buildSnapshot(joinCode);
+  if (!snapshot) return null;
+  io.to(channels(joinCode).room).emit(SERVER_EVENTS.ROOM_STATE, { ...snapshot, ...extra });
+  return snapshot;
+};
+
+/** Emits just the queue — what a reorder or a removal actually changes. */
+const broadcastQueue = async (io, joinCode, { reason = 'updated' } = {}) => {
+  const snapshot = await buildSnapshot(joinCode);
+  if (!snapshot) return null;
+  io.to(channels(joinCode).room).emit(SERVER_EVENTS.QUEUE_UPDATED, {
+    queue: snapshot.queue,
+    queueRevision: snapshot.room.queueRevision,
+    queueLength: snapshot.room.queueLength,
+    reason,
+  });
+  return snapshot;
+};
+
+/** Pushes the online guest list to both the TV and the phones. */
+const broadcastGuests = async (io, joinCode) => {
+  const room = await roomCache.load(joinCode);
+  if (!room) return;
+  const guests = room.guests.filter((g) => g.isOnline).map(serializeGuest);
+  io.to(channels(joinCode).room).emit(SERVER_EVENTS.ROOM_GUESTS, {
+    guests,
+    guestCount: guests.length,
+  });
+};
+
+/**
+ * Recomputes `connectionCount` from the live presence store and marks guests
+ * online/offline accordingly. The socket layer is the only thing that knows
+ * who is truly connected, so it owns these two fields.
+ */
+const reconcilePresence = async (io, joinCode) => {
+  const room = await roomCache.load(joinCode);
+  if (!room) return;
+
+  const liveSocketIds = new Set(roomStore.socketsInRoom(joinCode));
+  let dirty = false;
+
+  room.guests.forEach((guest) => {
+    const online = guest.socketId ? liveSocketIds.has(guest.socketId) : false;
+    if (guest.isOnline !== online) {
+      guest.isOnline = online;
+      dirty = true;
+    }
+    if (!online && guest.socketId) {
+      guest.socketId = null;
+      dirty = true;
+    }
+  });
+
+  const count = liveSocketIds.size;
+  if (room.connectionCount !== count) {
+    room.connectionCount = count;
+    dirty = true;
+  }
+
+  if (dirty) {
+    await room.save();
+    roomCache.invalidate(joinCode);
+  }
+};
+
+// ── Handlers ───────────────────────────────────────────────────────────────
+
+/**
+ * `room:join` — the one event both surfaces send. A TV joins as host (with the
+ * hostToken it kept after POST /api/rooms), a phone joins as a guest.
+ */
+const handleRoomJoin = guard(
+  async (socket, { ack, args }) => {
+    const payload = args[0] || {};
+    const { joinCode } = payload;
+    if (!joinCode) throw socketError(ERR.BAD_ARGUMENT, 'joinCode is required');
+
+    const code = String(joinCode).trim().toUpperCase();
+    const room = await roomCache.load(code);
+
+    if (!room) throw socketError(ERR.ROOM_NOT_FOUND, 'That room code is not active');
+    if (room.status === ROOM_STATUS.CLOSED) {
+      throw socketError(ERR.ROOM_CLOSED, 'This room has been closed');
+    }
+
+    const isHost = Boolean(payload.hostToken) && (await verifyHostToken(code, payload.hostToken));
+    const side = isHost ? 'host' : 'remote';
+
+    // A locked room refuses new guests but never refuses its own TV.
+    if (!isHost && room.status === ROOM_STATUS.LOCKED) {
+      throw socketError(ERR.ROOM_LOCKED, 'The host locked this room');
+    }
+
+    if (!isHost) {
+      if (room.guests.filter((g) => g.isOnline).length >= env.maxGuestsPerRoom) {
+        throw socketError(ERR.QUEUE_FULL, 'This room is full');
+      }
+    }
+
+    const ch = channels(code);
+    // A reconnect from the same phone must not leave the old socket in the room.
+    const stale = roomStore.socketsInRoom(code).filter((id) => {
+      const s = roomStore.get(id);
+      return payload.guestId && s?.guestId === payload.guestId && id !== socket.id;
+    });
+    stale.forEach((id) => {
+      ioOf(socket).sockets.get(id)?.leave(ch.room);
+      roomStore.drop(id);
+    });
+
+    socket.join(ch.room);
+    socket.join(isHost ? ch.hosts : ch.guests);
+
+    const guestId = isHost ? payload.guestId || `host-${socket.id}` : payload.guestId;
+    roomStore.track(socket.id, {
+      joinCode: code,
+      guestId,
+      nickname: payload.nickname || (isHost ? room.hostName : 'Guest'),
+      side,
+      isHost,
+    });
+
+    // Register/refresh the guest record so presence survives a page reload.
+    if (!isHost) {
+      if (!guestId) throw socketError(ERR.BAD_ARGUMENT, 'guestId is required to join as a guest');
+      const existing = room.findGuest(guestId);
+      if (existing) {
+        existing.nickname = payload.nickname || existing.nickname;
+        existing.socketId = socket.id;
+        existing.isOnline = true;
+        existing.lastSeenAt = new Date();
+      } else {
+        room.guests.push({
+          guestId,
+          nickname: payload.nickname || 'Guest',
+          avatar: payload.avatar || null,
+          role: 'guest',
+          socketId: socket.id,
+          isOnline: true,
+        });
+      }
+      room.connectionCount = roomStore.socketsInRoom(code).length;
+      room.touch();
+      await room.save();
+      roomCache.invalidate(code);
+    }
+
+    const snapshot = await buildSnapshot(code);
+
+    ok(ack, {
+      side,
+      isHost,
+      guestId,
+      socketId: socket.id,
+      serverTime: Date.now(),
+      ...snapshot,
+    });
+
+    // Everyone else learns the new guest list; the joining client got the
+    // snapshot in its ack and does not need the echo.
+    socket.to(ch.room).emit(SERVER_EVENTS.QUEUE_UPDATED, {
+      queue: snapshot.queue,
+      queueRevision: snapshot.room.queueRevision,
+      reason: 'join',
+    });
+    await broadcastGuests(ioOf(socket), code);
+  },
+  { label: 'room:join' }
+);
+
+/** Explicit leave — keeps presence honest when the client navigates away. */
+const handleRoomLeave = guard(
+  async (socket, { ack }) => {
+    const session = sessionFor(socket);
+    if (!session) return ok(ack, {});
+
+    const ch = channels(session.joinCode);
+    socket.leave(ch.room);
+    socket.leave(session.side === 'host' ? ch.hosts : ch.guests);
+    roomStore.drop(socket.id);
+
+    await reconcilePresence(ioOf(socket), session.joinCode);
+    await broadcastGuests(ioOf(socket), session.joinCode);
+    return ok(ack, {});
+  },
+  { label: 'room:leave' }
+);
+
+/**
+ * Heartbeat. A phone in a pocket stops sending frames; without this the TV
+ * would keep showing a "ghost" guest forever.
+ */
+const handleHeartbeat = guard(
+  async (socket, { ack }) => {
+    const session = sessionFor(socket);
+    if (!session) throw socketError(ERR.NOT_IN_ROOM, 'Join a room first');
+
+    const room = await roomCache.load(session.joinCode);
+    if (room && session.guestId) {
+      const guest = room.findGuest(session.guestId);
+      if (guest) {
+        guest.lastSeenAt = new Date();
+        guest.isOnline = true;
+      }
+    }
+    return ok(ack, { serverTime: Date.now() });
+  },
+  { label: 'room:heartbeat' }
+);
+
+/** Verified against the stored token; input is never trusted for authority. */
+const verifyHostToken = async (joinCode, token) => {
+  const Room_ = Room;
+  const room = await Room_.findOne({ joinCode, status: { $in: ['open', 'locked'] } }).select(
+    '+hostToken'
+  );
+  if (!room || !room.hostToken) return false;
+  // Constant-ish comparison: both sides are fixed-length generated tokens.
+  return room.hostToken === String(token);
+};
+
+/**
+ * The io instance is reachable off any socket; this keeps the helper readable
+ * and makes the dependency explicit at each call site.
+ */
+const ioOf = (socket) => socket.nsp.server;
+
+module.exports = {
+  sessionFor,
+  buildSnapshot,
+  broadcastState,
+  broadcastQueue,
+  broadcastGuests,
+  reconcilePresence,
+  verifyHostToken,
+  ioOf,
+  handleRoomJoin,
+  handleRoomLeave,
+  handleHeartbeat,
+  CLIENT_EVENTS,
+  SERVER_EVENTS,
+  channels,
+  roomStore,
+  roomCache,
+  fail,
+};

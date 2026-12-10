@@ -1,0 +1,22 @@
+node_modules/
+dist/
+build/
+coverage/
+.env
+.env.local
+.env.*.local
+*.log
+npm-debug.log*
+
+# Runtime uploads — MIDI charts and SoundFonts are large binaries and
+# are re-uploaded per deployment. Keep the folders, drop the files.
+server/uploads/midi/*
+server/uploads/soundfonts/*
+server/uploads/covers/*
+!server/uploads/*/.gitkeep
+
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
