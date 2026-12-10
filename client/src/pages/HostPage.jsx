@@ -14,15 +14,16 @@ import { Status } from '../context/connectionStatus';
 import ConnectionBadge from '../components/ConnectionBadge';
 import NowPlayingPanel from '../components/NowPlayingPanel';
 import YoutubeStage from '../components/YoutubeStage';
+import MidiStage from '../components/MidiStage';
 import QueueList from '../components/QueueList';
 import { getHostToken } from '../sockets/guestId';
 
 /**
- * Host / TV stage — Phase 2.
+ * Host / TV stage — Phase 2 through 4.
  *
  * This is the device that owns the room: it keeps the QR code on screen, shows
- * the current number and what is next, and — from Phase 3 onwards — is the only
- * device that actually renders audio and reports `song:ended`.
+ * the current number and what is next, and is the only device that actually
+ * renders audio and reports `song:ended`.
  *
  * The host token kept after POST /api/rooms is what proves authority on the
  * socket, so a guest's phone cannot drive the transport just by opening /host.
@@ -72,6 +73,15 @@ export default function HostPage() {
    * the server to move on instead of leaving the room staring at an error.
    */
   const handleVideoError = useCallback(() => {
+    handleSongEnded();
+  }, [handleSongEnded]);
+
+  /**
+   * Same contract for Engine B. A `.mid` that fails to parse or a missing file
+   * is a dead end on a TV, so the stage moves the party on rather than leaving
+   * an error on screen the host has to walk over and clear.
+   */
+  const handleAudioError = useCallback(() => {
     handleSongEnded();
   }, [handleSongEnded]);
 
@@ -142,9 +152,9 @@ export default function HostPage() {
           }}
         >
           <Box sx={{ flex: { xs: '1 1 100%', lg: '1 1 62%' }, minWidth: 0 }}>
-            {/* Engine A — the YouTube player, and the only thing in the app that
-                makes sound. Engine B (MIDI/KAR, Phase 4) will mount here too; the
-                current song's `engine` decides which one renders. */}
+            {/* Engine A — the YouTube player, and one of only two components in
+                the app that make sound. `currentSong.engine` decides which
+                engine renders here. */}
             {currentSong?.engine === 'youtube' && currentSong?.youtubeVideoId ? (
               <YoutubeStage
                 key={currentSong.id}
@@ -156,6 +166,25 @@ export default function HostPage() {
                 durationSec={currentSong.durationSec}
                 onEnded={handleSongEnded}
                 onError={handleVideoError}
+              />
+            ) : currentSong?.engine === 'midi' && currentSong?.midiUrl ? (
+              /* Engine B — the MIDI/KAR synthesizer and the syllable wipe.
+                 `key` forces a fresh engine per song: reusing the hook across
+                 tracks would leave the previous note scheduler running. */
+              <MidiStage
+                key={currentSong.id}
+                midiUrl={currentSong.midiUrl}
+                shouldPlay={isPlaying}
+                volume={nowPlaying?.masterVolume ?? 1}
+                transpose={nowPlaying?.transpose ?? 0}
+                tempo={nowPlaying?.tempo ?? 1}
+                melodyGuideOn={nowPlaying?.melodyGuideOn ?? true}
+                melodyTrack={nowPlaying?.melodyTrack ?? 4}
+                mutedTracks={nowPlaying?.mutedTracks ?? []}
+                title={currentSong.title}
+                singerName={currentSong.singerName}
+                onEnded={handleSongEnded}
+                onError={handleAudioError}
               />
             ) : (
               <Box
@@ -170,8 +199,8 @@ export default function HostPage() {
               >
                 <Typography variant="caption">
                   {currentSong
-                    ? 'MIDI/KAR synthesizer and lyric wipe arrive in Phase 4 — queueing and playback state are live.'
-                    : 'The video stage appears here when a YouTube song starts.'}
+                    ? 'This song has no playable source — it may be missing its file on the server.'
+                    : 'The stage appears here when a song starts.'}
                 </Typography>
               </Box>
             )}
