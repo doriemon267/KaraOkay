@@ -10,7 +10,7 @@ import { getGuestId } from '../sockets/guestId';
  * Design decisions worth knowing before reading the code:
  *
  * 1. **The server is the source of truth.** Nothing is derived from local
- *    optimistic state except a short-lived "pending" marker, so two devices can
+ *    optimistic state except a short-lived \"pending\" marker, so two devices can
  *    never disagree about the queue.
  * 2. **Reconnect is a first-class path, not an edge case.** A phone that sleeps
  *    gets a new socket id; on `connect` the hook re-joins with the same guestId
@@ -19,6 +19,8 @@ import { getGuestId } from '../sockets/guestId';
  * 3. **queueRevision is compared, not trusted.** Every queue broadcast carries
  *    the revision counter; if an incoming one is older than what we hold (a
  *    reordered frame from a slow socket), it is dropped.
+ * 4. **The effect never leaves the room on cleanup.** See the note there — it is
+ *    the single most important line in this file.
  */
 
 const initialState = {
@@ -147,12 +149,19 @@ export default function useSocketRoom({
   const guestIdRef = useRef(getGuestId());
   const heartbeatRef = useRef(null);
   const nicknameRef = useRef(nickname);
+  // Mirrors `state.status` for the heartbeat timer, which is created once and
+  // would otherwise close over the status value it had at mount time.
+  const statusRef = useRef(state.status);
 
   // The nickname is read at join time and on heartbeat, so a guest renaming
   // themselves mid-session does not need to reconnect.
   useEffect(() => {
     nicknameRef.current = nickname;
   }, [nickname]);
+
+  useEffect(() => {
+    statusRef.current = state.status;
+  }, [state.status]);
 
   const code = useMemo(() => String(joinCode || '').trim().toUpperCase(), [joinCode]);
 
@@ -196,7 +205,25 @@ export default function useSocketRoom({
     const socket = side === 'host' ? connectHostSocket() : connectRemoteSocket();
     socketRef.current = socket;
 
-    const onConnect = () => join(socket);
+    /**
+     * Re-join on every connect, not just the first.
+     *
+     * When the server restarts, socket.io reconnects the transport on its own —
+     * but the server has no memory of which room this socket belonged to. Without
+     * a fresh `room:join` the screen stays *connected* while hearing nothing,
+     * which looks exactly like "the queue only updates when I refresh".
+     */
+    const onConnect = () => {
+      join(socket);
+    };
+
+    // Socket.IO fires this after a successful automatic reconnect; the join
+    // above already ran, so this exists to make the recovery visible in the
+    // console when something is being debugged.
+    const onReconnect = () => {
+      console.info('[socket] reconnected — rejoining room', code);
+    };
+
     const onDisconnect = (reason) => {
       if (reason === 'io client disconnect') return; // we did this on purpose
       dispatch({ type: 'connecting' });
@@ -217,6 +244,7 @@ export default function useSocketRoom({
     const onClosed = (payload) => dispatch({ type: 'closed', payload });
 
     socket.on('connect', onConnect);
+    socket.on('reconnect', onReconnect);
     socket.on('disconnect', onDisconnect);
     socket.on('connect_error', onConnectError);
 
@@ -234,18 +262,37 @@ export default function useSocketRoom({
     if (socket.connected) join(socket);
     else socket.connect();
 
-    // Presence heartbeat. A phone in a pocket stops sending frames; without this
-    // the TV would show a guest who left an hour ago.
+    // Presence heartbeat. The guard on `joined` matters: the timer starts the
+    // moment the page opens, so without it the first tick can land before the
+    // join has been acknowledged and the server has no session to match it
+    // against — which surfaced as a red "Join a room first" in the console.
     heartbeatRef.current = setInterval(() => {
-      if (socket.connected) socket.emit(CLIENT_EVENTS.ROOM_HEARTBEAT, {});
+      if (socket.connected && statusRef.current === 'joined') {
+        socket.emit(CLIENT_EVENTS.ROOM_HEARTBEAT, {});
+      }
     }, 25000);
 
     return () => {
       clearInterval(heartbeatRef.current);
-      socket.emit(CLIENT_EVENTS.ROOM_LEAVE, {});
-      socket.removeListener('connect', onConnect);
-      socket.removeListener('disconnect', onDisconnect);
-      socket.removeListener('connect_error', onConnectError);
+      // `off`, not `removeListener`, and only the listeners this effect added.
+      // A blanket wipe here would strip handlers the other surface of a shared
+      // socket still relies on.
+      socket.off('connect', onConnect);
+      socket.off('reconnect', onReconnect);
+      socket.off('disconnect', onDisconnect);
+      socket.off('connect_error', onConnectError);
+
+      // Deliberately NOT emitting `room:leave` here.
+      //
+      // This cleanup runs on every re-run of the effect, and React StrictMode
+      // runs effects twice on mount in development. Leaving the room from here
+      // detached the socket from its channel and then never re-joined it, since
+      // the socket stayed connected and so no new `connect` event fired to
+      // trigger the join above. The screen looked live while hearing nothing —
+      // the "I have to refresh to see the queue" symptom exactly.
+      //
+      // An explicit leave belongs to whoever navigates away; a dropped
+      // transport is handled by the server's own disconnect handler.
       [
         SERVER_EVENTS.ROOM_STATE,
         SERVER_EVENTS.QUEUE_UPDATED,
@@ -257,7 +304,7 @@ export default function useSocketRoom({
         SERVER_EVENTS.NOTICE,
         SERVER_EVENTS.ERROR,
         SERVER_EVENTS.ROOM_CLOSED,
-      ].forEach((evt) => socket.removeAllListeners(evt));
+      ].forEach((evt) => socket.off(evt));
       // The socket itself stays alive: a side can be left and rejoined without
       // tearing down the transport, which keeps reconnects instant.
     };

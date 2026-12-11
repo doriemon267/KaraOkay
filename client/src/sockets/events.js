@@ -67,6 +67,7 @@ export const REACTIONS = ['👏', '🔥', '❤️', '😂', '🎉', '😮', '�
 export const PLAYBACK_ENGINE = { YOUTUBE: 'youtube', MIDI: 'midi' };
 
 export const TRANSPOSE_RANGE = { min: -6, max: 6 };
+
 export const TEMPO_RANGE = { min: 0.5, max: 1.5, step: 0.05 };
 
 /** Human-readable text for every error code the server's ack contract sends. */
@@ -85,6 +86,7 @@ export const SOCKET_ERROR_TEXT = {
   NOTHING_PLAYING: 'Nothing is playing right now',
   NOTHING_QUEUED: 'The queue is empty',
   ITEM_NOT_FOUND: 'That song is no longer in the queue',
+  ALREADY_QUEUED: 'That song is already in the queue',
   CONTROLS_DISABLED: 'Only the host can control playback',
   THROTTLED: 'Slow down a little',
   BAD_ARGUMENT: 'Something was not right with that request',

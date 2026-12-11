@@ -13,7 +13,7 @@ const Room = require('../models/Room');
 const { ROOM_STATUS } = require('../config/constants');
 const { SERVER_EVENTS, channels } = require('./events');
 const roomCache = require('./roomCache');
-const { sessionFor, buildSnapshot, ioOf, broadcastGuests } = require('./rooms.handler');
+const { sessionFor, buildSnapshot, ioOf, broadcastToRoom, broadcastGuests } = require('./rooms.handler');
 const { ERR, ok, socketError, guard } = require('./ack');
 
 const EDITABLE = [
@@ -75,7 +75,7 @@ const handleSettingsUpdate = guard(
     roomCache.invalidate(room.joinCode);
 
     const snapshot = await buildSnapshot(room.joinCode);
-    ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.ROOM_STATE, {
+    broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.ROOM_STATE, {
       ...snapshot,
       reason: 'settings',
       by: session.nickname || null,
@@ -109,10 +109,10 @@ const handleLockToggle = guard(
         ? { locked: true, by: session.nickname || 'host' }
         : { level: 'info', message: 'The host unlocked the room', locked: false };
 
-    ioOf(socket).to(channels(room.joinCode).room).emit(event, frame);
+    broadcastToRoom(ioOf(socket), channels(room.joinCode).room, event, frame);
 
     const snapshot = await buildSnapshot(room.joinCode);
-    ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.ROOM_STATE, {
+    broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.ROOM_STATE, {
       ...snapshot,
       reason: 'lock',
     });

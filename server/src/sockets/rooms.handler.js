@@ -30,11 +30,52 @@ const buildSnapshot = async (joinCode, { includeHistory = false } = {}) => {
   return serializeRoomState(room, { queue: items, includeHistory });
 };
 
+/**
+ * Broadcast to every surface in the room: the TV on `/host` and the phones on
+ * `/remote`.
+ *
+ * Socket.IO rooms are namespace-scoped: every namespace owns its own adapter
+ * and its own set of rooms (each Namespace runs `_initAdapter` on creation).
+ * `io.to(channel)` — and `ioOf(socket)` is the `Server` instance, whose
+ * `to()` delegates to `this.sockets`, i.e. the default namespace `/` — only
+ * reaches sockets that joined that channel on `/`. No screen ever does:
+ * every screen joins `room:<code>` on `/host` or `/remote`. So every broadcast
+ * through `io.to(channel)` was a silent no-op: the write reached Mongo, the
+ * ack answered `ok: true`, and every screen stayed stale until it re-joined
+ * and got the snapshot from the join ack — the "refresh to see the queue"
+ * bug. `BroadcastOperator.emit()` never throws, so nothing surfaced in logs.
+ *
+ * Emitting on both namespaces with the same channel string reaches every
+ * socket that joined `room:<code>`, on either screen. `io.of(nsp)` is safe to
+ * call here: `registerRoomSocket` creates both namespaces at startup, and an
+ * absent namespace simply has no listeners.
+ *
+ * The member-count line is the verification tripwire for this exact class of
+ * bug: if the host socket is in the channel, the host count is >= 1 at emit
+ * time.
+ */
+const broadcastToRoom = (io, channel, event, payload) => {
+  const hosts = io.of('/host').adapter.rooms.get(channel)?.size ?? 0;
+  const remotes = io.of('/remote').adapter.rooms.get(channel)?.size ?? 0;
+  console.log(
+    '[socket] broadcast %s -> %s: %d host socket(s), %d remote socket(s)',
+    event,
+    channel,
+    hosts,
+    remotes,
+  );
+  io.of('/host').to(channel).emit(event, payload);
+  io.of('/remote').to(channel).emit(event, payload);
+};
+
 /** Emits the snapshot to the whole room (TV + every phone). */
 const broadcastState = async (io, joinCode, extra = {}) => {
   const snapshot = await buildSnapshot(joinCode);
   if (!snapshot) return null;
-  io.to(channels(joinCode).room).emit(SERVER_EVENTS.ROOM_STATE, { ...snapshot, ...extra });
+  broadcastToRoom(io, channels(joinCode).room, SERVER_EVENTS.ROOM_STATE, {
+    ...snapshot,
+    ...extra,
+  });
   return snapshot;
 };
 
@@ -42,7 +83,7 @@ const broadcastState = async (io, joinCode, extra = {}) => {
 const broadcastQueue = async (io, joinCode, { reason = 'updated' } = {}) => {
   const snapshot = await buildSnapshot(joinCode);
   if (!snapshot) return null;
-  io.to(channels(joinCode).room).emit(SERVER_EVENTS.QUEUE_UPDATED, {
+  broadcastToRoom(io, channels(joinCode).room, SERVER_EVENTS.QUEUE_UPDATED, {
     queue: snapshot.queue,
     queueRevision: snapshot.room.queueRevision,
     queueLength: snapshot.room.queueLength,
@@ -56,7 +97,7 @@ const broadcastGuests = async (io, joinCode) => {
   const room = await roomCache.load(joinCode);
   if (!room) return;
   const guests = room.guests.filter((g) => g.isOnline).map(serializeGuest);
-  io.to(channels(joinCode).room).emit(SERVER_EVENTS.ROOM_GUESTS, {
+  broadcastToRoom(io, channels(joinCode).room, SERVER_EVENTS.ROOM_GUESTS, {
     guests,
     guestCount: guests.length,
   });
@@ -133,13 +174,19 @@ const handleRoomJoin = guard(
     }
 
     const ch = channels(code);
-    // A reconnect from the same phone must not leave the old socket in the room.
+
+    // A reconnect from the same phone must not leave the old socket in the
+    // room. The stale socket is found through the presence store rather than by
+    // looking it up on the namespace: `nsp.sockets` is a Map in socket.io v4,
+    // and calling `.get()` on it unconditionally is what used to throw
+    // "ioOf(...).sockets.get is not a function" and take the whole join down
+    // with it — so the host never entered its room and heard no broadcasts.
     const stale = roomStore.socketsInRoom(code).filter((id) => {
       const s = roomStore.get(id);
       return payload.guestId && s?.guestId === payload.guestId && id !== socket.id;
     });
     stale.forEach((id) => {
-      ioOf(socket).sockets.get(id)?.leave(ch.room);
+      leaveStaleSocket(socket, id, ch.room);
       roomStore.drop(id);
     });
 
@@ -191,9 +238,12 @@ const handleRoomJoin = guard(
       ...snapshot,
     });
 
-    // Everyone else learns the new guest list; the joining client got the
-    // snapshot in its ack and does not need the echo.
-    socket.to(ch.room).emit(SERVER_EVENTS.QUEUE_UPDATED, {
+    // Everyone else learns the new guest list. The joining client already has
+    // the snapshot in its ack, so the echo is redundant for it but harmless
+    // (same revision it already holds). It goes to both namespaces because
+    // rooms are namespace-scoped: the joining socket's peers live in its own
+    // namespace, and the other surface lives in the other one.
+    broadcastToRoom(ioOf(socket), ch.room, SERVER_EVENTS.QUEUE_UPDATED, {
       queue: snapshot.queue,
       queueRevision: snapshot.room.queueRevision,
       reason: 'join',
@@ -202,6 +252,31 @@ const handleRoomJoin = guard(
   },
   { label: 'room:join' }
 );
+
+/**
+ * Best-effort removal of a superseded socket from a room.
+ *
+ * Written defensively because the shape of this lookup differs between
+ * socket.io versions and because a failure here must never abort a join that
+ * has otherwise succeeded — the presence store, not the namespace, is what the
+ * app relies on for membership.
+ */
+function leaveStaleSocket(socket, socketId, roomChannel) {
+  try {
+    const nsp = ioOf(socket);
+    const lookup = nsp?.sockets;
+
+    if (lookup && typeof lookup.get === 'function') {
+      lookup.get(socketId)?.leave(roomChannel);
+      return;
+    }
+    if (lookup && typeof lookup === 'object' && lookup[socketId]) {
+      lookup[socketId].leave(roomChannel);
+    }
+  } catch (err) {
+    console.warn('[socket] could not detach a replaced socket:', err.message);
+  }
+}
 
 /** Explicit leave — keeps presence honest when the client navigates away. */
 const handleRoomLeave = guard(
@@ -224,11 +299,16 @@ const handleRoomLeave = guard(
 /**
  * Heartbeat. A phone in a pocket stops sending frames; without this the TV
  * would keep showing a "ghost" guest forever.
+ *
+ * A heartbeat that arrives before `room:join` has finished is answered as a
+ * no-op rather than refused. The client's timer starts as soon as the page
+ * opens, so on a slow first join the first tick genuinely can land first —
+ * and an error the user can do nothing about is worse than no error.
  */
 const handleHeartbeat = guard(
   async (socket, { ack }) => {
     const session = sessionFor(socket);
-    if (!session) throw socketError(ERR.NOT_IN_ROOM, 'Join a room first');
+    if (!session) return ok(ack, { serverTime: Date.now(), pending: true });
 
     const room = await roomCache.load(session.joinCode);
     if (room && session.guestId) {
@@ -245,8 +325,7 @@ const handleHeartbeat = guard(
 
 /** Verified against the stored token; input is never trusted for authority. */
 const verifyHostToken = async (joinCode, token) => {
-  const Room_ = Room;
-  const room = await Room_.findOne({ joinCode, status: { $in: ['open', 'locked'] } }).select(
+  const room = await Room.findOne({ joinCode, status: { $in: ['open', 'locked'] } }).select(
     '+hostToken'
   );
   if (!room || !room.hostToken) return false;
@@ -266,9 +345,11 @@ module.exports = {
   broadcastState,
   broadcastQueue,
   broadcastGuests,
+  broadcastToRoom,
   reconcilePresence,
   verifyHostToken,
   ioOf,
+  leaveStaleSocket,
   handleRoomJoin,
   handleRoomLeave,
   handleHeartbeat,
