@@ -19,6 +19,12 @@ const http = axios.create({
 // created and kept for the lifetime of the tab.
 let hostToken = sessionStorage.getItem('karaoke:hostToken') || null;
 
+// Thin admin gate: a single password (POST /api/admin/login) issues a short-
+// lived JWT stored here. Admin routes (/admin page, song/SoundFont writes) send
+// it as `Authorization: Bearer <jwt>`. It is unrelated to the host token — a
+// host can never inherit admin rights and vice versa.
+let adminToken = sessionStorage.getItem('karaoke:adminToken') || null;
+
 export const setHostToken = (token) => {
   hostToken = token;
   if (token) sessionStorage.setItem('karaoke:hostToken', token);
@@ -27,8 +33,17 @@ export const setHostToken = (token) => {
 
 export const getHostToken = () => hostToken;
 
+export const setAdminToken = (token) => {
+  adminToken = token;
+  if (token) sessionStorage.setItem('karaoke:adminToken', token);
+  else sessionStorage.removeItem('karaoke:adminToken');
+};
+
+export const getAdminToken = () => adminToken;
+
 http.interceptors.request.use((config) => {
   if (hostToken) config.headers['x-host-token'] = hostToken;
+  if (adminToken) config.headers.Authorization = `Bearer ${adminToken}`;
   return config;
 });
 
@@ -88,6 +103,11 @@ export const soundfontsApi = {
   list: () => http.get('/api/soundfonts'),
   default: () => http.get('/api/soundfonts/default'),
   setDefault: (id) => http.post(`/api/soundfonts/${id}/default`),
+};
+
+export const adminApi = {
+  login: (password) => http.post('/api/admin/login', { password }),
+  me: () => http.get('/api/admin/me'),
 };
 
 export const uploadsApi = {

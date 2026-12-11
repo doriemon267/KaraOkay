@@ -4,6 +4,7 @@ const express = require('express');
 const controller = require('../controllers/song.controller');
 const { validateBody, validateQuery, rules } = require('../middlewares/validate');
 const { PLAYBACK_ENGINE, SONG_SOURCE } = require('../config/constants');
+const { requireAdmin } = require('../middlewares/auth');
 
 const router = express.Router();
 
@@ -40,6 +41,6 @@ router.post(
 
 router.get('/:id', controller.getSong);
 router.patch('/:id', controller.updateSong);
-router.delete('/:id', controller.deleteSong);
+router.delete('/:id', requireAdmin, controller.deleteSong);
 
 module.exports = router;

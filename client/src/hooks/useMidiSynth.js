@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { parseMidi } from '../audio/midiParser';
+import { parseSoundFont } from '../audio/soundfont';
 import { ytFetchBinary } from '../audio/midiLoader';
 import { soundfontsApi } from '../api/http';
 
@@ -37,6 +38,65 @@ function fallbackWave(channel) {
   return 'triangle';
 }
 
+/**
+ * parseMidi deliberately skips program-change events ("the synth reads
+ * instruments itself"), so no program travels with a noteOn. Every melodic
+ * channel therefore defaults to General MIDI program 0 (acoustic grand); the
+ * drum channel (10) is percussion and always uses the oscillator fallback.
+ */
+const programForChannel = (channel) => {
+  if (channel === DRUM_CHANNEL) return null;
+  return 0;
+};
+
+/**
+ * Decode one SF2 sample (16-bit PCM, mono or linked stereo) from the raw
+ * sdta bytes into a Web Audio AudioBuffer. Cached per sample index.
+ */
+const decodeSample = (ctx, sfx, sampleIndex) => {
+  const cached = sfx.samples.get(sampleIndex);
+  if (cached) return cached;
+
+  const ab = decodeSampleFromBytes(ctx, sfx.bankBytes, sfx.bank, sampleIndex);
+  sfx.samples.set(sampleIndex, ab);
+  return ab;
+};
+
+const decodeSampleFromBytes = (ctx, bankBytes, bank, sampleIndex) => {
+  // Find the shdr descriptor for this sample index by scanning zones.
+  const presets = bank.presets || {};
+  let descriptor = null;
+  for (const prog of Object.keys(presets)) {
+    for (const zone of presets[prog].zones) {
+      if (zone.sampleIndex === sampleIndex) { descriptor = zone.sample; break; }
+    }
+    if (descriptor) break;
+  }
+  if (!descriptor) throw new Error(`no sample descriptor for index ${sampleIndex}`);
+
+  // shdr start/end are offsets within the sdta chunk; sdtaOffset locates sdta
+  // within the whole file buffer.
+  const absoluteStart = bank.sdtaOffset + descriptor.start;
+  const length = descriptor.end - descriptor.start;
+  const bytes = new Uint8Array(bankBytes, absoluteStart, length);
+  const channels = (descriptor.sampleType & 8) ? 2 : 1; // LINKED bit -> stereo
+  const bytesPerSample = 2;
+  const samplesPerChannel = Math.floor(bytes.length / (bytesPerSample * channels));
+  const rate = descriptor.sampleRate || 44100;
+  const ab = ctx.createBuffer(channels, samplesPerChannel, rate);
+  for (let c = 0; c < channels; c++) {
+    const ch = ab.getChannelData(c);
+    for (let i = 0; i < samplesPerChannel; i++) {
+      const idx = (i * channels + c) * bytesPerSample;
+      const view = new DataView(bytes.buffer, bytes.byteOffset + idx, bytesPerSample);
+      const v = view.getInt16(0, true);
+      ch[i] = v / 32768;
+    }
+  }
+  return ab;
+};
+
+
 export default function useMidiSynth({
   midiUrl = null,
   soundfontUrl = null,
@@ -59,7 +119,7 @@ export default function useMidiSynth({
 
   const ctxRef = useRef(null);
   const masterRef = useRef(null);
-  const soundfontRef = useRef(null); // decoded AudioBuffers by preset, when loaded
+  const soundfontRef = useRef(null); // { bank, bankBytes, samples: Map<idx, AudioBuffer> } when a bank loads
   const notesRef = useRef([]); // sorted note list
   const cursorRef = useRef(0); // next note index to schedule
   const startCtxTimeRef = useRef(0); // AudioContext time when playback began
@@ -154,6 +214,11 @@ export default function useMidiSynth({
   }, [midiUrl, enabled, ensureContext]);
 
   // ── SoundFont bank, when the server has one ─────────────────────────────
+  // parseSoundFont walks the RIFF pdta/sdta tables (see client/src/audio/soundfont.js).
+  // spessasynth_lib re-exports no SF2 parser, and spessasynth_core's Synthetizer is
+  // an AudioWorklet-based player — a second audio path this app deliberately avoids.
+  // So the bank is hand-rolled here; on any parse failure the oscillator fallback
+  // is used and the path is logged, never silently hidden.
   useEffect(() => {
     if (!enabled) return undefined;
     let cancelled = false;
@@ -172,13 +237,23 @@ export default function useMidiSynth({
       })
       .then((buffer) => {
         if (!buffer || cancelled) return;
-        // A real .sf2 parser is out of scope here; the bank is kept so a
-        // future revision can decode presets, and its presence flips the
-        // engine into "has a bank" mode for the UI.
-        soundfontRef.current = { loaded: true, bytes: buffer.byteLength };
+        try {
+          const bank = parseSoundFont(buffer);
+          soundfontRef.current = {
+            bank,
+            bankBytes: buffer,
+            samples: new Map(), // decoded AudioBuffers, filled lazily per sample index
+          };
+          console.info(`[synth] SoundFont loaded: "${bank.name}" (${bank.sampleCount} samples, ${Object.keys(bank.presets).length} presets)`);
+        } catch (err) {
+          // Parse failure → oscillator fallback, logged plainly.
+          console.warn('[synth] SoundFont parse failed — oscillator fallback:', err.message);
+          soundfontRef.current = null;
+        }
       })
-      .catch(() => {
+      .catch((err) => {
         /* No bank available — the oscillator fallback covers it. */
+        console.info('[synth] No SoundFont bank available — oscillator fallback');
       });
 
     return () => {
@@ -204,25 +279,96 @@ export default function useMidiSynth({
     // key control on a videoke machine.
     const transposed = Math.max(0, Math.min(127, pitch + live.transpose));
 
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = fallbackWave(channel);
-    osc.frequency.value = pitchToFreq(transposed);
+    const sfx = soundfontRef.current;
+    const program = programForChannel(channel);
 
-    // Percussion gets a short percussive envelope; melodic notes a soft one.
-    const peak = Math.max(0.0001, (velocity / 127) * 0.22);
-    const attack = channel === DRUM_CHANNEL ? 0.001 : 0.008;
-    const release = channel === DRUM_CHANNEL ? 0.08 : 0.35;
+    // ── Oscillator fallback path ─────────────────────────────────────────
+    // Used for: no bank loaded, the drum channel, a program the bank does not
+    // cover, or any decode failure. Always logged so silence is never mistaken
+    // for a working bank.
+    const oscFallback = (reason) => {
+      console.log(`[synth] voice path: oscillator (channel ${channel}, reason: ${reason})`);
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = fallbackWave(channel);
+      osc.frequency.value = pitchToFreq(transposed);
 
-    gain.gain.setValueAtTime(0.0001, when);
-    gain.gain.linearRampToValueAtTime(peak, when + attack);
-    gain.gain.exponentialRampToValueAtTime(0.0001, when + release);
+      const peak = Math.max(0.0001, (velocity / 127) * 0.22);
+      const attack = channel === DRUM_CHANNEL ? 0.001 : 0.008;
+      const release = channel === DRUM_CHANNEL ? 0.08 : 0.35;
 
-    osc.connect(gain);
-    gain.connect(master);
-    osc.start(when);
-    osc.stop(when + release + 0.02);
+      gain.gain.setValueAtTime(0.0001, when);
+      gain.gain.linearRampToValueAtTime(peak, when + attack);
+      gain.gain.exponentialRampToValueAtTime(0.0001, when + release);
+
+      osc.connect(gain);
+      gain.connect(master);
+      osc.start(when);
+      osc.stop(when + release + 0.02);
+    };
+
+    // ── SoundFont sample path ────────────────────────────────────────────
+    if (!sfx || !sfx.bank || program === null) {
+      return oscFallback(!sfx || !sfx.bank ? 'no bank loaded' : 'percussion channel');
+    }
+
+    const preset = sfx.bank.presets[program];
+    if (!preset) {
+      return oscFallback(`program ${program} not in bank`);
+    }
+
+    const zone = preset.zones.find(
+      (z) => pitch >= z.keyLo && pitch <= z.keyHi && velocity >= z.velLo && velocity <= z.velHi
+    );
+    if (!zone) {
+      return oscFallback(`no zone for pitch ${pitch}/velocity ${velocity} in program ${program}`);
+    }
+
+    let source;
+    try {
+      const ab = decodeSample(ctx, sfx, zone.sampleIndex);
+      source = ctx.createBufferSource();
+      source.buffer = ab;
+      source.playbackRate.value = 2 ** ((transposed - zone.rootKey) / 12);
+
+      if (zone.loop && zone.loopEnd > zone.loopStart && zone.sample.sampleRate) {
+        const rate = zone.sample.sampleRate;
+        source.loop = true;
+        source.loopStart = zone.loopStart / rate;
+        source.loopEnd = zone.loopEnd / rate;
+      }
+
+      // ADSR envelope. Notes carry no duration (parseMidi drops note-offs), so
+      // a fixed perceived length is used; looped samples keep sounding through
+      // the sustain, then release.
+      const peak = Math.max(0.0001, (velocity / 127) * 0.45);
+      const attack = 0.01;
+      const decay = 0.15;
+      const sustainLevel = peak * 0.35;
+      const noteDur = 1.2;
+      const release = 0.3;
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, when);
+      gain.gain.linearRampToValueAtTime(peak, when + attack);
+      gain.gain.exponentialRampToValueAtTime(sustainLevel, when + attack + decay);
+      gain.gain.exponentialRampToValueAtTime(0.0001, when + noteDur + release);
+
+      source.connect(gain);
+      gain.connect(master);
+      source.start(when);
+      source.stop(when + noteDur + release + 0.05);
+
+      console.log(
+        `[synth] voice path: soundfont (program ${program}, sample ${zone.sampleIndex}, root ${zone.rootKey}, pitch ${transposed})`
+      );
+    } catch (err) {
+      // Decode failure → oscillator fallback, logged plainly.
+      console.warn('[synth] SoundFont voice decode failed — oscillator fallback:', err.message);
+      return oscFallback('decode failure');
+    }
   }, []);
+
 
   /** Milliseconds of song time that correspond to a wall-clock moment. */
   const songMsAt = useCallback((ctxTime) => {

@@ -358,13 +358,40 @@ const handleTrackMute = guard(
 // ── Song end ───────────────────────────────────────────────────────────────
 
 /**
+ * Generates the end-of-song score server-side so every screen agrees on the
+ * same number. There is no microphone pitch-matching in this app (and none is
+ * attempted here) — the score is a deterministic, lighthearted 0-100 number
+ * keyed off the song, so the same song always earns the same result.
+ */
+const scoreLabels = [
+  'Needs more practice', 'Getting there', 'Not bad', 'Solid',
+  'Great job', 'Wonderful', 'SALAMAT!', 'Star quality', 'Legendary',
+];
+
+const hashCode = (s) => {
+  let h = 0;
+  for (let i = 0; i < String(s).length; i++) h = ((h << 5) - h + String(s).charCodeAt(i)) | 0;
+  return h;
+};
+
+const generateScore = ({ songId, title, songCode }) => {
+  const seed = hashCode(`${songId}|${title}|${songCode || ''}`);
+  // Deterministic but spread across the fun range; 70+ is "good".
+  const score = 55 + (Math.abs(seed) % 45);
+  const band = Math.min(Math.floor(score / 10), scoreLabels.length - 1);
+  return { score, scoreLabel: scoreLabels[band] };
+};
+
+/**
  * `song:ended` — sent by the host TV when the player reaches the end.
  * Ownership is asserted against the reported queueItemId, so a stale `ended`
  * from a previous song cannot skip the one now playing.
  */
 const handleSongEnded = guard(
   async (socket, { ack, args }) => {
-    const { queueItemId, score = null, scoreLabel = null } = args[0] || {};
+    const { queueItemId } = args[0] || {};
+    // The client may echo a score, but it is never trusted: no real pitch
+    // matching exists, so the server generates the authoritative number.
     const { room, session } = await contextFor(socket);
 
     if (!session.isHost) throw socketError(ERR.HOST_ONLY, 'Only the stage screen ends a song');
@@ -384,6 +411,13 @@ const handleSongEnded = guard(
     if (current.status !== 'playing') {
       return ok(ack, { ignored: true, reason: 'not-playing' });
     }
+
+    const scoreResult = generateScore({
+      songId: current.song,
+      title: current.songSnapshot?.title || '',
+      songCode: current.songSnapshot?.songCode || null,
+    });
+    const { score, scoreLabel } = scoreResult;
 
     await current.markPlayed({ score, scoreLabel });
 
@@ -407,30 +441,45 @@ const handleSongEnded = guard(
     await room.save();
     roomCache.invalidate(room.joinCode);
 
+    const gap = room.settings?.gapBetweenSongsSec ?? 3;
     const endedPayload = {
       item: serializeQueueItem(current),
       score,
       scoreLabel,
       autoAdvance: room.settings?.autoAdvance ?? true,
-      gapBetweenSongsSec: room.settings?.gapBetweenSongsSec ?? 3,
+      gapBetweenSongsSec: gap,
     };
     broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.SONG_ENDED, endedPayload);
-    if (score !== null) {
-      broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.SONG_SCORED, {
-        item: serializeQueueItem(current),
-        score,
-        scoreLabel,
-      });
-    }
+    broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.SONG_SCORED, {
+      item: serializeQueueItem(current),
+      score,
+      scoreLabel,
+    });
 
     ok(ack, { ended: true, ...endedPayload });
 
-    // Auto-advance is the default videoke behaviour. With it off the host plays
-    // master of ceremonies and starts each number by hand.
+    // Auto-advance is the default videoke behaviour. It is deferred by
+    // gapBetweenSongsSec so the score card actually has time to be seen before
+    // the next number starts. With autoAdvance off the host is MC and starts
+    // each song by hand.
     if (endedPayload.autoAdvance) {
-      room.nowPlaying.status = 'idle';
-      const started = await startNextIfIdle(socket, room.joinCode);
-      if (started) return started;
+      setTimeout(async () => {
+        try {
+          const started = await startNextIfIdle(socket, room.joinCode);
+          if (!started) {
+            const snapshot = await buildSnapshot(room.joinCode);
+            broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.ROOM_STATE, {
+              ...snapshot,
+              reason: 'queue-empty',
+            });
+          }
+        } catch (err) {
+          // A failed auto-advance is not fatal — the host can start the next
+          // song manually. Leave the room idle rather than crashing the socket.
+          console.warn('[playback] auto-advance after song end failed:', err.message);
+        }
+      }, gap * 1000);
+      return endedPayload;
     }
 
     await broadcastQueue(ioOf(socket), room.joinCode, { reason: 'ended' });
