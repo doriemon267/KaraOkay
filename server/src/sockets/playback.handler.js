@@ -18,6 +18,7 @@ const roomCache = require('./roomCache');
 const {
   buildSnapshot,
   broadcastQueue,
+  broadcastToRoom,
   ioOf,
 } = require('./rooms.handler');
 const {
@@ -34,8 +35,17 @@ const { ERR, ok, socketError, guard } = require('./ack');
 /** Pushes the transport state to the room (and optionally one socket alone). */
 const emitPlayback = async (socket, room, { toSocket = null } = {}) => {
   const payload = serializeNowPlaying(room);
-  const target = toSocket ? ioOf(socket).to(toSocket) : ioOf(socket).to(channels(room.joinCode).room);
-  target.emit(SERVER_EVENTS.PLAYBACK_STATE, payload);
+  if (toSocket) {
+    // Unicast to a specific socket, wherever it lives: rooms are
+    // namespace-scoped, so look the socket up on both surfaces rather than
+    // addressing its personal room on the default namespace `/`.
+    const target = io.of('/host').sockets.get(toSocket) ?? io.of('/remote').sockets.get(toSocket);
+    target?.emit(SERVER_EVENTS.PLAYBACK_STATE, payload);
+    return payload;
+  }
+  // Rooms are namespace-scoped: `io.to(channel)` only reaches the default
+  // namespace `/`, where no screen ever joins. Broadcast on both surfaces.
+  broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.PLAYBACK_STATE, payload);
   return payload;
 };
 
@@ -131,7 +141,7 @@ const handleNext = guard(
 
     if (!started) {
       const snapshot = await buildSnapshot(room.joinCode);
-      ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.ROOM_STATE, {
+      broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.ROOM_STATE, {
         ...snapshot,
         reason: 'queue-empty',
       });
@@ -237,7 +247,7 @@ const handleTranspose = guard(
     await persistPlayback(room);
 
     const nowPlaying = await emitPlayback(socket, room);
-    ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.MIDI_STATE, {
+    broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.MIDI_STATE, {
       transpose: room.nowPlaying.transpose,
       tempo: room.nowPlaying.tempo,
       melodyGuideOn: room.nowPlaying.melodyGuideOn,
@@ -265,7 +275,7 @@ const handleTempo = guard(
     await persistPlayback(room);
 
     const nowPlaying = await emitPlayback(socket, room);
-    ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.MIDI_STATE, {
+    broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.MIDI_STATE, {
       transpose: room.nowPlaying.transpose,
       tempo: room.nowPlaying.tempo,
       melodyGuideOn: room.nowPlaying.melodyGuideOn,
@@ -297,7 +307,7 @@ const handleGuideToggle = guard(
 
     await persistPlayback(room);
     const nowPlaying = await emitPlayback(socket, room);
-    ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.MIDI_STATE, {
+    broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.MIDI_STATE, {
       transpose: room.nowPlaying.transpose,
       tempo: room.nowPlaying.tempo,
       melodyGuideOn: on,
@@ -333,7 +343,7 @@ const handleTrackMute = guard(
 
     await persistPlayback(room);
     const nowPlaying = await emitPlayback(socket, room);
-    ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.MIDI_STATE, {
+    broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.MIDI_STATE, {
       transpose: room.nowPlaying.transpose,
       tempo: room.nowPlaying.tempo,
       melodyGuideOn: room.nowPlaying.melodyGuideOn,
@@ -404,9 +414,9 @@ const handleSongEnded = guard(
       autoAdvance: room.settings?.autoAdvance ?? true,
       gapBetweenSongsSec: room.settings?.gapBetweenSongsSec ?? 3,
     };
-    ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.SONG_ENDED, endedPayload);
+    broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.SONG_ENDED, endedPayload);
     if (score !== null) {
-      ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.SONG_SCORED, {
+      broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.SONG_SCORED, {
         item: serializeQueueItem(current),
         score,
         scoreLabel,

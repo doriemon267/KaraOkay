@@ -23,6 +23,7 @@ const roomCache = require('./roomCache');
 const {
   buildSnapshot,
   broadcastQueue,
+  broadcastToRoom,
   ioOf,
 } = require('./rooms.handler');
 const { serializeQueueItem, serializeNowPlaying } = require('./serializers');
@@ -199,7 +200,7 @@ const handleQueueAdd = guard(
     const serialized = serializeQueueItem(item);
     ok(ack, { item: serialized, requiresApproval, queueRevision: room.queueRevision });
 
-    ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.QUEUE_ITEM_ADDED, {
+    broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.QUEUE_ITEM_ADDED, {
       item: serialized,
       requiresApproval,
       by: session.nickname || null,
@@ -257,7 +258,7 @@ const handleQueueRemove = guard(
     const serialized = serializeQueueItem(item);
     ok(ack, { item: serialized, queueRevision: room.queueRevision });
 
-    ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.QUEUE_ITEM_REMOVED, {
+    broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.QUEUE_ITEM_REMOVED, {
       item: serialized,
       by: session.nickname || null,
     });
@@ -399,7 +400,7 @@ const startNextIfIdle = async (socket, joinCode) => {
     roomCache.invalidate(joinCode);
 
     const snapshot = await buildSnapshot(joinCode);
-    ioOf(socket).to(channels(joinCode).room).emit(SERVER_EVENTS.ROOM_STATE, {
+    broadcastToRoom(ioOf(socket), channels(joinCode).room, SERVER_EVENTS.ROOM_STATE, {
       ...snapshot,
       reason: 'queue-empty',
     });
@@ -445,7 +446,7 @@ const beginPlayback = async (socket, room, item) => {
     autoAdvance: room.settings?.autoAdvance ?? true,
   };
 
-  ioOf(socket).to(channels(room.joinCode).room).emit(SERVER_EVENTS.SONG_STARTED, payload);
+  broadcastToRoom(ioOf(socket), channels(room.joinCode).room, SERVER_EVENTS.SONG_STARTED, payload);
   await broadcastQueue(ioOf(socket), room.joinCode, { reason: 'start' });
 
   // Play count feeds the "popular" sort, and it is the host that actually

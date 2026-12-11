@@ -25,6 +25,7 @@ const {
   handleHeartbeat,
   reconcilePresence,
   broadcastGuests,
+  broadcastToRoom,
   sessionFor,
 } = require('./rooms.handler');
 const {
@@ -137,13 +138,11 @@ function bindHandlers(socket, path) {
     try {
       await reconcilePresence(io_of(socket), session.joinCode);
       await broadcastGuests(io_of(socket), session.joinCode);
-      io_of(socket)
-        .to(channels(session.joinCode).room)
-        .emit(SERVER_EVENTS.NOTICE, {
-          level: 'info',
-          message: `${session.nickname || 'Someone'} left`,
-          reason,
-        });
+      broadcastToRoom(io_of(socket), channels(session.joinCode).room, SERVER_EVENTS.NOTICE, {
+        level: 'info',
+        message: `${session.nickname || 'Someone'} left`,
+        reason,
+      });
     } catch (err) {
       console.error('[socket] disconnect cleanup failed:', err.message);
     }
