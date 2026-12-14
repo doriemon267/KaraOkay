@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Stack, Typography } from '@mui/material';
 
 import useYoutubePlayer from '../hooks/useYoutubePlayer';
@@ -26,9 +26,13 @@ export default function YoutubeStage({
   title,
   singerName,
   durationSec = 0,
+  // When the stage owns the whole TV, drop the 62vh cap so the 16:9 frame fills.
+  fullBleed = false,
 }) {
   const [fatal, setFatal] = useState(null);
-  const containerId = 'karaoke-youtube-stage';
+  // React owns this wrapper only; the YT iframe is mounted into a child we
+  // create imperatively, so React never tries to remove a node YT replaced.
+  const hostRef = useRef(null);
 
   // The parent's callbacks are wrapped in refs inside the hook, so a re-render
   // here never rebuilds the player and never restarts the audio.
@@ -45,7 +49,7 @@ export default function YoutubeStage({
   );
 
   const player = useYoutubePlayer({
-    containerId,
+    hostRef,
     videoId,
     volume,
     onEnded: handleEnded,
@@ -54,14 +58,24 @@ export default function YoutubeStage({
   });
 
   // The room state is the source of truth for play/pause; the player follows it.
-  const desired = useRef(null);
-  if (desired.current !== shouldPlay) {
-    desired.current = shouldPlay;
-    if (player.ready) {
-      if (shouldPlay) player.play();
-      else player.pause();
-    }
-  }
+  // This must be an effect on `ready` too: on a new song the player is not ready
+  // yet when `shouldPlay` flips true, so deciding during render would record the
+  // intent but never call play() once the player becomes ready — the next song
+  // would sit idle until someone nudged it from the remote.
+  useEffect(() => {
+    if (!player.ready) return;
+    if (shouldPlay) player.play();
+    else player.pause();
+    // videoId is in the deps so a reused player re-starts the newly loaded
+    // video: shouldPlay can stay `true` across two songs, and without this the
+    // effect would not run again after loadVideoById.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [player.ready, shouldPlay, videoId, player.play, player.pause]);
+
+  // A failed video must not poison the next one when the player is reused.
+  useEffect(() => {
+    setFatal(null);
+  }, [videoId]);
 
   const progress = useMemo(() => {
     const total = player.durationSec || durationSec || 0;
@@ -97,10 +111,11 @@ export default function YoutubeStage({
   }
 
   return (
-    <Frame>
-      {/* The IFrame API replaces this div with its own iframe, so the wrapper
-          must stay mounted and sized at all times. */}
-      <div id={containerId} style={{ width: '100%', height: '100%' }} />
+    <Frame fill={fullBleed}>
+      {/* Stable host wrapper. The IFrame API replaces a *child* of this node
+          with its iframe, never this node itself, so React can always unmount
+          it safely. */}
+      <div ref={hostRef} style={{ width: '100%', height: '100%' }} />
 
       {!player.ready && (
         <Overlay>
@@ -158,18 +173,19 @@ export default function YoutubeStage({
   );
 }
 
-function Frame({ children }) {
+function Frame({ children, fill = false }) {
   return (
     <Box
       sx={{
         position: 'relative',
         width: '100%',
-        aspectRatio: '16 / 9',
-        maxHeight: '62vh',
-        borderRadius: tokens.radius.lg,
+        // `fill` mimics a real fullscreen video: take the whole box, let the
+        // player letterbox itself inside, instead of constraining to 16:9.
+        ...(fill ? { height: '100%' } : { aspectRatio: '16 / 9', maxHeight: '62vh' }),
+        borderRadius: fill ? 0 : tokens.radius.lg,
         overflow: 'hidden',
         backgroundColor: '#000',
-        border: `1px solid ${tokens.color.border}`,
+        border: fill ? 'none' : `1px solid ${tokens.color.border}`,
       }}
     >
       {children}

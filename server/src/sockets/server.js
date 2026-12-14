@@ -12,6 +12,10 @@ let io = null;
 /** Origins allowed to open a socket. Wildcards are explicit, never implicit. */
 const resolveOrigin = (origin, callback) => {
   if (!origin) return callback(null, true); // native app / curl
+  // Capacitor APK serves the remote from capacitor://localhost.
+  if (origin.startsWith('capacitor://') || origin === 'http://localhost') {
+    return callback(null, true);
+  }
   if (env.clientOrigins.includes('*') || env.clientOrigins.includes(origin)) {
     return callback(null, true);
   }

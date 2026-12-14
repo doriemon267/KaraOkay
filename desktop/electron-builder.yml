@@ -1,0 +1,47 @@
+appId: com.karaoke.host
+productName: KaraoQueue
+copyright: Copyright © 2026 KaraoQueue
+
+directories:
+  output: dist
+  buildResources: build
+
+files:
+  - main.js
+  - preload.js
+  - package.json
+
+# Server code + pre-built client ship as plain resources (not asar'd):
+# the server resolves sibling files (uploads, dist) relative to its folder.
+extraResources:
+  - from: ../server
+    to: server
+    filter:
+      - "**/*"
+      - "!node_modules/**"
+      - "!data/**"
+      - "!uploads/**"
+  - from: ../client/dist
+    to: client
+  - from: ../server/node_modules
+    to: server/node_modules
+
+asar: true
+
+win:
+  target:
+    - portable
+    - nsis
+  icon: build/icon.png
+
+portable:
+  artifactName: KaraoQueue-Portable.exe
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  shortcutName: KaraoQueue
+
+publish: null

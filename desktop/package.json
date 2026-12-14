@@ -1,0 +1,21 @@
+{
+  "name": "karaoke-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "KaraoQueue desktop host — packaged Express + SQLite server with a host-screen window",
+  "main": "main.js",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "electron .",
+    "build:client": "npm --prefix ../client run build",
+    "pack": "npm run build:client && electron-builder --dir",
+    "dist": "npm run build:client && electron-builder",
+    "dist:portable": "npm run build:client && electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "^39.8.10",
+    "electron-builder": "^26.0.0"
+  }
+}

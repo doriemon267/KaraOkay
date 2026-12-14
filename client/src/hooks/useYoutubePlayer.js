@@ -45,7 +45,7 @@ function loadYouTubeApi() {
 const YT_STATE = { UNSTARTED: -1, ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3, CUED: 5 };
 
 export default function useYoutubePlayer({
-  containerId = 'youtube-stage-player',
+  hostRef,
   videoId = null,
   volume = 1,
   onEnded,
@@ -75,15 +75,26 @@ export default function useYoutubePlayer({
   }, [volume]);
 
   // ── Create / destroy the player ──────────────────────────────────────────
+  // The IFrame API *replaces* its target element with an <iframe>. If that
+  // target is a node React owns, React's later unmount calls removeChild on an
+  // element YT already deleted → "Failed to execute 'removeChild' on 'Node'".
+  // So React owns only the stable host wrapper (hostRef); we append a throwaway
+  // child, hand it to YT, and clean up both the player and the child ourselves.
   useEffect(() => {
     if (!enabled) return undefined;
     let cancelled = false;
+    let mount = null;
 
     loadYouTubeApi()
       .then((YT) => {
-        if (cancelled) return;
+        if (cancelled || !hostRef?.current) return;
 
-        playerRef.current = new YT.Player(containerId, {
+        mount = document.createElement('div');
+        mount.style.width = '100%';
+        mount.style.height = '100%';
+        hostRef.current.appendChild(mount);
+
+        playerRef.current = new YT.Player(mount, {
           height: '100%',
           width: '100%',
           playerVars: {
@@ -137,10 +148,13 @@ export default function useYoutubePlayer({
         /* already gone */
       }
       playerRef.current = null;
+      // destroy() removes the iframe YT swapped in; the mount placeholder is
+      // detached by then, so only remove it if it is still attached.
+      if (mount && mount.parentNode) mount.parentNode.removeChild(mount);
       setReady(false);
       setPlaying(false);
     };
-  }, [containerId, enabled]);
+  }, [hostRef, enabled]);
 
   // ── Load a new video when the queue moves on ─────────────────────────────
   const loadedRef = useRef(null);
@@ -214,7 +228,6 @@ export default function useYoutubePlayer({
 
   return {
     playerRef,
-    containerId,
     ready,
     playing,
     positionSec,

@@ -4,9 +4,9 @@ const env = require('../config/env');
 const ApiError = require('../utils/ApiError');
 
 /**
- * One JSON error envelope for the whole API. Multer, Mongoose and Mongo each
- * raise their own error shapes — they are normalised here so the client never
- * has to branch on `err.name`.
+ * One JSON error envelope for the whole API. Multer, validation and the
+ * SQLite layer each raise their own error shapes — they are normalised here
+ * so the client never has to branch on `err.name`.
  */
 // eslint-disable-next-line no-unused-vars
 const errorHandler = (err, req, res, next) => {
@@ -37,29 +37,27 @@ const errorHandler = (err, req, res, next) => {
 };
 
 function normalise(err) {
-  // Mongoose validation
-  if (err.name === 'ValidationError' && err.errors) {
-    return new ApiError(422, 'Validation failed', {
-      code: 'VALIDATION_ERROR',
-      details: Object.values(err.errors).map((e) => ({
-        field: e.path,
-        message: e.message,
-      })),
-    });
+  // Model validation (e.g. Song.create requires midi.url / youtube.videoId)
+  if (err.code === 'BAD_ARGUMENT' || (err.name === 'ValidationError' && err.errors)) {
+    const details = err.errors
+      ? Object.values(err.errors).map((e) => ({ field: e.path, message: e.message }))
+      : [{ field: 'body', message: err.message }];
+    return new ApiError(422, 'Validation failed', { code: 'VALIDATION_ERROR', details });
   }
 
-  // Bad ObjectId
-  if (err.name === 'CastError') {
-    return new ApiError(400, `Invalid value for ${err.path}`, { code: 'CAST_ERROR' });
-  }
-
-  // Duplicate key
-  if (err.code === 11000) {
-    const field = Object.keys(err.keyPattern || err.keyValue || { field: 1 }).join(', ');
+  // SQLite unique-constraint violation (song_code, join_code, …)
+  if (err.code === 'SQLITE_CONSTRAINT_UNIQUE' || (err.code === 'ERR_SQLITE_ERROR' && /UNIQUE constraint failed/.test(err.message || ''))) {
+    const m = /UNIQUE constraint failed: (\S+)/.exec(err.message || '');
+    const field = m ? m[1].split('.').pop() : 'field';
     return new ApiError(409, `A record with that ${field} already exists`, {
       code: 'DUPLICATE_KEY',
       details: [{ field, message: 'Must be unique' }],
     });
+  }
+
+  // SQLite foreign-key / misc constraint errors
+  if (err.code === 'ERR_SQLITE_ERROR' && /constraint failed/i.test(err.message || '')) {
+    return new ApiError(409, err.message, { code: 'CONSTRAINT_FAILED' });
   }
 
   // Multer leftovers (the upload middleware normally catches these first)
@@ -68,8 +66,8 @@ function normalise(err) {
     return new ApiError(status, `Upload failed: ${err.message}`, { code: err.code });
   }
 
-  // Mongoose connection trouble
-  if (err.name === 'MongooseServerSelectionError') {
+  // Database unavailable (file locked, missing dir, …)
+  if (err.code === 'ERR_SQLITE_ERROR' || err.code === 'SQLITE_CANTOPEN') {
     return new ApiError(503, 'Database unavailable', { code: 'DB_UNAVAILABLE' });
   }
 

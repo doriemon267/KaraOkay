@@ -34,6 +34,8 @@ const initialState = {
   error: null,
   notice: null,
   lastSongEnded: null,
+  // Recent floating reactions (newest last, capped in the reducer).
+  reactions: [],
 };
 
 function reducer(state, action) {
@@ -122,6 +124,16 @@ function reducer(state, action) {
 
     case 'notice':
       return { ...state, notice: action.payload };
+
+    case 'reaction':
+      // Capped tail: expired frames are filtered at render time, and an
+      // eight-hour party must not grow this array without bound.
+      // `receivedAt` is stamped locally so the overlay's TTL never depends on
+      // the host screen's clock agreeing with the server's.
+      return {
+        ...state,
+        reactions: [...state.reactions, { ...action.payload, receivedAt: Date.now() }].slice(-40),
+      };
 
     case 'error':
       return { ...state, error: action.payload, status: state.status === 'joined' ? 'joined' : 'error' };
@@ -242,6 +254,7 @@ export default function useSocketRoom({
     const onError = (payload) =>
       dispatch({ type: 'error', payload: errorText(payload?.code, payload?.message) });
     const onClosed = (payload) => dispatch({ type: 'closed', payload });
+    const onReaction = (payload) => dispatch({ type: 'reaction', payload });
 
     socket.on('connect', onConnect);
     socket.on('reconnect', onReconnect);
@@ -258,6 +271,7 @@ export default function useSocketRoom({
     socket.on(SERVER_EVENTS.NOTICE, onNotice);
     socket.on(SERVER_EVENTS.ERROR, onError);
     socket.on(SERVER_EVENTS.ROOM_CLOSED, onClosed);
+    socket.on(SERVER_EVENTS.REACTION_BROADCAST, onReaction);
 
     if (socket.connected) join(socket);
     else socket.connect();
@@ -304,6 +318,7 @@ export default function useSocketRoom({
         SERVER_EVENTS.NOTICE,
         SERVER_EVENTS.ERROR,
         SERVER_EVENTS.ROOM_CLOSED,
+        SERVER_EVENTS.REACTION_BROADCAST,
       ].forEach((evt) => socket.off(evt));
       // The socket itself stays alive: a side can be left and rejoined without
       // tearing down the transport, which keeps reconnects instant.

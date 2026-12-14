@@ -414,6 +414,16 @@ const startNextIfIdle = async (socket, joinCode) => {
 const beginPlayback = async (socket, room, item) => {
   const song = await Song.findById(item.song).lean();
 
+  // At most one song may be on stage. Concurrent starts (two queue:add frames,
+  // or next racing song:ended) can otherwise leave two items marked `playing`:
+  // the idle check reads a cached Room doc that neither caller has saved yet.
+  // In the normal path startNextIfIdle already returned early, so this matches
+  // nothing; it only repairs the race.
+  await QueueItem.updateMany(
+    { room: room._id, status: 'playing', _id: { $ne: item._id } },
+    { $set: { status: 'played' } }
+  );
+
   await item.markPlaying({});
   // A song's own playback hints win over the room defaults.
   item.playback.transpose = song?.trackConfig?.initialTranspose ?? 0;

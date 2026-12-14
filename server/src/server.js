@@ -9,27 +9,34 @@ require('./models'); // register every schema/ref before the first query
 
 const httpServer = http.createServer(app);
 
-const start = async () => {
-  try {
-    await connectDB();
-    createSocketServer(httpServer);
+let started = false;
 
-    await new Promise((resolve) => httpServer.listen(env.port, '0.0.0.0', resolve));
+/**
+ * Start the API + sockets. Exported so Electron can run the server
+ * in-process (see desktop/main.js); the CLI path below calls it directly.
+ * Safe to call once — subsequent calls resolve immediately.
+ */
+const startServer = async () => {
+  if (started) return httpServer;
+  started = true;
+  await connectDB();
+  createSocketServer(httpServer);
 
-    console.log('');
-    console.log('  🎤  KaraOkay server ready');
-    console.log(`      env      : ${env.nodeEnv}`);
-    console.log(`      api      : http://localhost:${env.port}/api/health`);
-    console.log(`      sockets  : ws://localhost:${env.port}/socket.io`);
-    console.log(`      uploads  : http://localhost:${env.port}/uploads`);
-    console.log(`      origins  : ${env.clientOrigins.join(', ')}`);
-    console.log(`      QR base  : ${env.publicClientUrl}`);
-    console.log('');
-  } catch (err) {
-    console.error('[server] failed to start:', err.message);
-    process.exit(1);
-  }
+  await new Promise((resolve) => httpServer.listen(env.port, env.host, resolve));
+
+  console.log('');
+  console.log('  🎤  KaraoQueue server ready');
+  console.log(`      env      : ${env.nodeEnv}`);
+  console.log(`      api      : http://localhost:${env.port}/api/health`);
+  console.log(`      sockets  : ws://localhost:${env.port}/socket.io`);
+  console.log(`      uploads  : http://localhost:${env.port}/uploads`);
+  console.log(`      origins  : ${env.clientOrigins.join(', ')}`);
+  console.log(`      QR base  : ${env.publicClientUrl}`);
+  console.log('');
+  return httpServer;
 };
+
+const start = startServer;
 
 // ── Graceful shutdown ──────────────────────────────────────────────────────
 // A karaoke box gets powered off mid-song; close sockets before the process
@@ -53,6 +60,13 @@ process.on('uncaughtException', (err) => {
   if (env.isProd) process.exit(1);
 });
 
-start();
+if (require.main === module) {
+  startServer().catch((err) => {
+    console.error('[server] failed to start:', err.message);
+    process.exit(1);
+  });
+}
 
 module.exports = httpServer;
+module.exports.startServer = startServer;
+module.exports.shutdown = shutdown;

@@ -1,166 +1,208 @@
 'use strict';
 
-const mongoose = require('mongoose');
-const { QUEUE_STATUS, PLAYBACK_ENGINE, TRANSPOSE_MIN, TRANSPOSE_MAX, TEMPO_MIN, TEMPO_MAX } =
-  require('../config/constants');
-
-const { Schema } = mongoose;
-
 /**
- * A single "number" in the videoke queue. Denormalised song fields are stored
- * on purpose: a finished room's history must stay readable even if the song
- * record is later edited or soft-deleted.
+ * QueueItem model — SQLite facade (Phase 1: MongoDB replacement).
+ * Same API as the Mongoose version, backed by SQLite.
+ * Nested documents (songSnapshot, playback, reactions) are JSON columns.
  */
-const queueItemSchema = new Schema(
-  {
-    room: { type: Schema.Types.ObjectId, ref: 'Room', required: true, index: true },
-    roomCode: { type: String, uppercase: true, index: true },
 
-    song: { type: Schema.Types.ObjectId, ref: 'Song', required: true, index: true },
-    // Snapshot at add-time (renders the queue without populating Song).
-    songSnapshot: {
-      title: { type: String, required: true },
-      artist: { type: String, default: 'Unknown Artist' },
-      songCode: String,
-      engine: { type: String, enum: Object.values(PLAYBACK_ENGINE) },
-      durationSec: { type: Number, default: 0 },
-      youtubeVideoId: String,
-      midiUrl: String,
-      hasLyrics: { type: Boolean, default: false },
-      coverUrl: String,
-    },
+const { run, get, all, Query, hydrate, orderSql: orderSqlFrom, buildWhere } = require('../db');
+const { QUEUE_STATUS } = require('../config/constants');
 
-    // ── Who is singing ───────────────────────────────────────────────────
-    singerName: { type: String, required: true, trim: true, maxlength: 40 },
-    addedByGuestId: { type: String, default: null },
-    addedByNickname: { type: String, default: null },
+const JSON_COLS = ['song_snapshot_json', 'playback_json', 'reactions_json'];
+const BOOL_COLS = ['approved'];
+/** Document field → column, for refs and JSON roots used in filters. */
+const FILTER_ALIASES = {
+  room: 'room_id', song: 'song_id',
+  songSnapshot: 'song_snapshot_json', playback: 'playback_json', reactions: 'reactions_json',
+  reactionCount: 'reaction_count', scoreLabel: 'score_label', removedReason: 'removed_reason',
+  approvedBy: 'approved_by', addedByGuestId: 'added_by_guest_id', addedByNickname: 'added_by_nickname',
+};
 
-    // ── Position + lifecycle ─────────────────────────────────────────────
-    position: { type: Number, required: true, min: 0, index: true },
-    status: {
-      type: String,
-      enum: Object.values(QUEUE_STATUS),
-      default: QUEUE_STATUS.PENDING,
-      index: true,
-    },
-    /** Set when the host approved a held item (requireApproval rooms). */
-    approved: { type: Boolean, default: true },
-    approvedBy: { type: String, default: null },
+const rowToDoc = (row) =>
+  hydrate(row, { jsonCols: JSON_COLS, boolCols: BOOL_COLS, aliases: { room_id: 'room', song_id: 'song' } });
 
-    // ── Live playback parameters captured at play-time ───────────────────
-    playback: {
-      engine: { type: String, enum: [...Object.values(PLAYBACK_ENGINE), null], default: null },
-      transpose: { type: Number, default: 0, min: TRANSPOSE_MIN, max: TRANSPOSE_MAX },
-      tempo: { type: Number, default: 1, min: TEMPO_MIN, max: TEMPO_MAX },
-      melodyGuideOn: { type: Boolean, default: true },
-      melodyTrack: { type: Number, default: 4, min: 1, max: 16 },
-      mutedTracks: { type: [Number], default: [] },
-      volume: { type: Number, default: 1, min: 0, max: 1 },
-      startedAt: { type: Date, default: null },
-      endedAt: { type: Date, default: null },
-      playedSeconds: { type: Number, default: 0, min: 0 },
-    },
+class QueueItem {
+  constructor(data) { Object.assign(this, data); this.id = this.id || this._id; }
 
-    score: { type: Number, default: null, min: 0, max: 100 },
-    scoreLabel: { type: String, default: null },
-
-    reactions: {
-      type: [
-        new Schema(
-          {
-            emoji: { type: String, required: true },
-            guestId: String,
-            nickname: String,
-            at: { type: Date, default: Date.now },
-          },
-          { _id: false }
-        ),
-      ],
-      default: [],
-    },
-    reactionCount: { type: Number, default: 0, min: 0 },
-
-    removedReason: { type: String, enum: ['host', 'guest', 'expired', 'skipped', null], default: null },
-  },
-  {
-    timestamps: true,
-    toJSON: { virtuals: true, versionKey: false },
-    toObject: { virtuals: true, versionKey: false },
+  toJSON() {
+    return { ...this, displayLabel: this.displayLabel, isActive: this.isActive };
   }
-);
 
-// ── Indexes ────────────────────────────────────────────────────────────────
-// The hot path: "give me the ordered pending queue for this room".
-queueItemSchema.index({ room: 1, status: 1, position: 1 }, { name: 'room_queue_order' });
-queueItemSchema.index({ room: 1, createdAt: -1 }, { name: 'room_history' });
-queueItemSchema.index({ room: 1, singerName: 1 }, { name: 'room_singer' });
-// Auto-expire stale pending items so an abandoned room doesn't grow forever.
-queueItemSchema.index({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 7, name: 'queue_ttl' });
+  get displayLabel() { return `${this.singerName} — ${this.songSnapshot?.title}`; }
+  get isActive() { return this.status === QUEUE_STATUS.PENDING || this.status === QUEUE_STATUS.PLAYING; }
 
-// ── Virtuals ───────────────────────────────────────────────────────────────
-queueItemSchema.virtual('displayLabel').get(function displayLabel() {
-  return `${this.singerName} — ${this.songSnapshot?.title}`;
-});
-
-queueItemSchema.virtual('isActive').get(function isActive() {
-  return this.status === QUEUE_STATUS.PENDING || this.status === QUEUE_STATUS.PLAYING;
-});
-
-// ── Methods ────────────────────────────────────────────────────────────────
-queueItemSchema.methods.markPlaying = function markPlaying(overrides = {}) {
-  this.status = QUEUE_STATUS.PLAYING;
-  this.playback = {
-    ...(this.playback?.toObject?.() ?? this.playback ?? {}),
-    engine: this.songSnapshot?.engine || null,
-    startedAt: new Date(),
-    ...overrides,
-  };
-  return this.save();
-};
-
-queueItemSchema.methods.markPlayed = function markPlayed({ score = null, scoreLabel = null } = {}) {
-  this.status = QUEUE_STATUS.PLAYED;
-  this.playback.endedAt = new Date();
-  if (this.playback.startedAt) {
-    this.playback.playedSeconds = Math.round(
-      (this.playback.endedAt.getTime() - this.playback.startedAt.getTime()) / 1000
-    );
+  static pendingForRoom(roomId) {
+    return new Query(QueueItem, async () => {
+      const rows = await all(
+        `SELECT * FROM queue_items WHERE room_id = ? AND status IN ('pending', 'playing') ORDER BY position ASC`,
+        [roomId]
+      );
+      return rows.map((r) => new QueueItem(rowToDoc(r)));
+    });
   }
-  this.score = score;
-  this.scoreLabel = scoreLabel;
-  return this.save();
-};
 
-queueItemSchema.methods.markSkipped = function markSkipped(reason = 'host') {
-  this.status = QUEUE_STATUS.SKIPPED;
-  this.removedReason = reason;
-  this.playback.endedAt = new Date();
-  return this.save();
-};
+  static async countDocuments(filter = {}) {
+    const { sql: whereSql, params } = buildWhere(filter, { aliases: FILTER_ALIASES });
+    const row = await get(`SELECT COUNT(*) AS cnt FROM queue_items WHERE ${whereSql}`, params);
+    return row ? Number(row.cnt) : 0;
+  }
 
-/**
- * Named `removeFromQueue`, not `remove`: Mongoose gives every document its own
- * `remove()`, and shadowing it triggers a startup warning and risks calling the
- * wrong method by accident.
- */
-queueItemSchema.methods.removeFromQueue = function removeFromQueue(reason = 'host') {
-  this.status = QUEUE_STATUS.REMOVED;
-  this.removedReason = reason;
-  return this.save();
-};
+  static findById(id) {
+    return new Query(QueueItem, async () => {
+      const row = await get(`SELECT * FROM queue_items WHERE id = ?`, [id]);
+      return row ? new QueueItem(rowToDoc(row)) : null;
+    });
+  }
 
-// ── Statics ────────────────────────────────────────────────────────────────
-queueItemSchema.statics.nextPosition = async function nextPosition(roomId) {
-  const last = await this.findOne({ room: roomId })
-    .sort({ position: -1 })
-    .select('position')
-    .lean();
-  return last ? last.position + 1 : 0;
-};
+  static findOne(filter = {}) {
+    const { sql: whereSql, params } = buildWhere(filter, { aliases: FILTER_ALIASES });
+    return new Query(QueueItem, async (sort) => {
+      const order = orderSqlFrom(sort, FILTER_ALIASES);
+      const row = await get(`SELECT * FROM queue_items WHERE ${whereSql} ${order} LIMIT 1`, params);
+      return row ? new QueueItem(rowToDoc(row)) : null;
+    });
+  }
 
-queueItemSchema.statics.pendingForRoom = function pendingForRoom(roomId) {
-  return this.find({ room: roomId, status: { $in: [QUEUE_STATUS.PENDING, QUEUE_STATUS.PLAYING] } })
-    .sort({ position: 1 });
-};
+  static find(filter = {}) {
+    const { sql: whereSql, params } = buildWhere(filter, { aliases: FILTER_ALIASES });
+    return new Query(QueueItem, async (sort, skip, limit) => {
+      const order = orderSqlFrom(sort, FILTER_ALIASES) || 'ORDER BY position ASC';
+      const limitSql = limit != null ? `LIMIT ${Number(limit)}` : '';
+      const offsetSql = skip ? `OFFSET ${Number(skip)}` : '';
+      const rows = await all(`SELECT * FROM queue_items WHERE ${whereSql} ${order} ${limitSql} ${offsetSql}`, params);
+      return rows.map((r) => new QueueItem(rowToDoc(r)));
+    });
+  }
 
-module.exports = mongoose.models.QueueItem || mongoose.model('QueueItem', queueItemSchema);
+  static async nextPosition(roomId) {
+    const row = await get(`SELECT position FROM queue_items WHERE room_id = ? ORDER BY position DESC LIMIT 1`, [roomId]);
+    return row ? row.position + 1 : 0;
+  }
+
+  static async create(payload) {
+    const id = payload._id || require('node:crypto').randomUUID();
+    const now = new Date().toISOString();
+    const f = {
+      id, room_id: payload.room, room_code: payload.roomCode, song_id: payload.song,
+      song_snapshot_json: JSON.stringify(payload.songSnapshot || {}),
+      singer_name: payload.singerName, added_by_guest_id: payload.addedByGuestId,
+      added_by_nickname: payload.addedByNickname, position: payload.position || 0,
+      status: payload.status || QUEUE_STATUS.PENDING, approved: payload.approved !== undefined ? (payload.approved ? 1 : 0) : 1,
+      approved_by: payload.approvedBy, playback_json: JSON.stringify(payload.playback || {}),
+      score: payload.score, score_label: payload.scoreLabel,
+      reactions_json: JSON.stringify(payload.reactions || []),
+      reaction_count: payload.reactionCount || 0, removed_reason: payload.removedReason,
+      created_at: now, updated_at: now,
+    };
+    const cols = Object.keys(f).join(', ');
+    const ph = Object.values(f).map(() => '?').join(', ');
+    await run(`INSERT INTO queue_items (${cols}) VALUES (${ph})`, Object.values(f));
+    const row = await get(`SELECT * FROM queue_items WHERE id = ?`, [id]);
+    return new QueueItem(rowToDoc(row));
+  }
+
+  /** Build SET fragments; supports $set (incl. dotted JSON paths) and $inc. */
+  static buildSet(update) {
+    const parts = [], params = [];
+    const set = update.$set || {};
+    const inc = update.$inc || {};
+    for (const [k, v] of Object.entries(set)) {
+      if (k.includes('.')) {
+        const [root, ...rest] = k.split('.');
+        const col = FILTER_ALIASES[root] || `${root}_json`;
+        parts.push(`${col} = json_set(COALESCE(${col}, '{}'), '$.${rest.join('.')}', json(?))`);
+        params.push(JSON.stringify(v instanceof Date ? v.toISOString() : v));
+      } else {
+        let col = k;
+        if (col === '_id' || col === 'id') col = 'id';
+        else if (FILTER_ALIASES[col]) col = FILTER_ALIASES[col];
+        parts.push(`${col} = ?`);
+        params.push(v instanceof Date ? v.toISOString() : (typeof v === 'boolean' ? (v ? 1 : 0) : v));
+      }
+    }
+    for (const [k, v] of Object.entries(inc)) {
+      const col = FILTER_ALIASES[k] || k;
+      parts.push(`${col} = COALESCE(${col}, 0) + ?`);
+      params.push(v);
+    }
+    return { parts, params };
+  }
+
+  static async updateMany(filter, update) {
+    const { sql: whereSql, params: whereParams } = buildWhere(filter, { aliases: FILTER_ALIASES });
+    const { parts, params } = QueueItem.buildSet(update);
+    if (!parts.length) return { modifiedCount: 0 };
+    params.push(...whereParams);
+    const result = run(`UPDATE queue_items SET ${parts.join(', ')} WHERE ${whereSql}`, params);
+    return { modifiedCount: result.changes || 0 };
+  }
+
+  static async updateOne(filter, update) {
+    return QueueItem.updateMany(filter, update);
+  }
+
+  async save() {
+    const now = new Date().toISOString();
+    const f = {
+      room_id: this.room, room_code: this.roomCode, song_id: this.song,
+      song_snapshot_json: JSON.stringify(this.songSnapshot || {}),
+      singer_name: this.singerName, added_by_guest_id: this.addedByGuestId,
+      added_by_nickname: this.addedByNickname, position: this.position,
+      status: this.status, approved: this.approved ? 1 : 0,
+      approved_by: this.approvedBy, playback_json: JSON.stringify(this.playback || {}),
+      score: this.score, score_label: this.scoreLabel,
+      reactions_json: JSON.stringify(this.reactions || []),
+      reaction_count: this.reactionCount || 0, removed_reason: this.removedReason,
+      updated_at: now,
+    };
+    const parts = [], vals = [];
+    for (const [k, v] of Object.entries(f)) { parts.push(`${k} = ?`); vals.push(v); }
+    vals.push(this.id || this._id);
+    await run(`UPDATE queue_items SET ${parts.join(', ')} WHERE id = ?`, vals);
+    return this;
+  }
+
+  markPlaying(overrides = {}) {
+    this.status = QUEUE_STATUS.PLAYING;
+    this.playback = {
+      ...(this.playback?.toObject?.() ?? this.playback ?? {}),
+      engine: this.songSnapshot?.engine || null,
+      startedAt: new Date(),
+      ...overrides,
+    };
+    return this.save();
+  }
+
+  async markPlayed({ score = null, scoreLabel = null } = {}) {
+    this.status = QUEUE_STATUS.PLAYED;
+    this.playback = { ...(this.playback || {}) };
+    this.playback.endedAt = new Date();
+    const started = this.playback.startedAt ? new Date(this.playback.startedAt) : null;
+    if (started && !Number.isNaN(started.getTime())) {
+      this.playback.playedSeconds = Math.round(
+        (this.playback.endedAt.getTime() - started.getTime()) / 1000
+      );
+    }
+    this.score = score;
+    this.scoreLabel = scoreLabel;
+    return this.save();
+  }
+
+  markSkipped(reason = 'host') {
+    this.status = QUEUE_STATUS.SKIPPED;
+    this.removedReason = reason;
+    this.playback.endedAt = new Date();
+    return this.save();
+  }
+
+  removeFromQueue(reason = 'host') {
+    this.status = QUEUE_STATUS.REMOVED;
+    this.removedReason = reason;
+    return this.save();
+  }
+
+  toObject() { return this.toJSON(); }
+}
+
+module.exports = QueueItem;

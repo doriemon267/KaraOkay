@@ -1,18 +1,20 @@
+import { resolveAssetUrl } from '../config/serverUrl';
+
 /**
  * Fetches a binary asset (a .mid/.kar chart or an .sf2 bank) as an ArrayBuffer.
  *
- * The URL from the API is relative (`/uploads/midi/...`), and in dev the Vite
- * proxy serves it from the same origin — so the plain fetch works and keeps the
- * QR-code-one-origin property intact. A 404 here usually means the upload
- * folder was wiped, which is worth saying plainly rather than surfacing as a
- * generic parse failure.
+ * The URL from the API is relative (`/uploads/midi/...`); in the browser the
+ * same origin (or Vite proxy) serves it, and inside the Capacitor APK
+ * `resolveAssetUrl` prefixes the configured host-PC address. A 404 here
+ * usually means the upload folder was wiped, which is worth saying plainly
+ * rather than surfacing as a generic parse failure.
  */
 export async function ytFetchBinary(url) {
   if (!url) throw new Error('No file URL was provided');
 
   let response;
   try {
-    response = await fetch(url, { credentials: 'same-origin' });
+    response = await fetch(resolveAssetUrl(url), { credentials: 'same-origin' });
   } catch (err) {
     throw new Error(`Could not reach the file server (${err.message})`);
   }

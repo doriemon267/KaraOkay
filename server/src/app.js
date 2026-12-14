@@ -34,6 +34,10 @@ app.use(
 app.use(
   cors({
     origin: (origin, cb) => {
+      // Capacitor APK (capacitor://localhost) and native WebViews send this.
+      if (origin && (origin.startsWith('capacitor://') || origin.startsWith('http://localhost'))) {
+        return cb(null, true);
+      }
       if (!origin || env.clientOrigins.includes('*') || env.clientOrigins.includes(origin)) {
         return cb(null, true);
       }
@@ -90,9 +94,13 @@ app.use(
 );
 
 // ── API ────────────────────────────────────────────────────────────────────
-app.get('/', (req, res) => {
-  res.json({
-    name: 'KaraOkay API',
+app.get('/', (req, res, next) => {
+  // In the packaged/Electron mode the host window loads `/` expecting the
+  // app, not this JSON. The static block below handles it; this route is
+  // only reached in dev/API-only mode.
+  if (env.isProd) return next();
+  return res.json({
+    name: 'KaraoQueue API',
     version: '1.0.0',
     phase: 1,
     docs: '/api/health',
@@ -105,13 +113,15 @@ app.use('/api/uploads', uploadLimiter);
 // ── Fallbacks ──────────────────────────────────────────────────────────────
 app.use('/api', notFound);
 
-// Serve the built client in production so one origin hosts both sides of the
-// party (and one QR link works for every phone).
-if (env.isProd) {
-  const clientDist = path.resolve(process.cwd(), '../client/dist');
-  app.use(express.static(clientDist));
-  app.get('*', (req, res) => res.sendFile(path.join(clientDist, 'index.html')));
-}
+  // Serve the built client in production so one origin hosts both sides of the
+  // party (and one QR link works for every phone). Electron points
+  // CLIENT_DIST at the packaged dist; dev keeps the repo-relative default
+  // but only when the folder actually exists (Vite serves it in dev).
+  const clientDist = env.clientDist;
+  if (env.isProd && require('fs').existsSync(path.join(clientDist, 'index.html'))) {
+    app.use(express.static(clientDist));
+    app.get('*', (req, res) => res.sendFile(path.join(clientDist, 'index.html')));
+  }
 
 app.use(errorHandler);
 

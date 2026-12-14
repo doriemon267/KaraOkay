@@ -13,17 +13,18 @@ export default defineConfig({
     host: true, // listen on 0.0.0.0 so the LAN IP is reachable from phones
     proxy: {
       '/api': {
-        target: 'http://localhost:5000',
+        target: 'http://172.16.11.93:5000',
         changeOrigin: true,
       },
       '/uploads': {
-        target: 'http://localhost:5000',
+        target: 'http://172.16.11.93:5000',
         changeOrigin: true,
       },
       '/socket.io': {
-        target: 'http://localhost:5000',
+        target: 'http://172.16.11.93:5000',
         ws: true,
         changeOrigin: true,
+        // rewriteWsOrigin: true,
       },
     },
   },

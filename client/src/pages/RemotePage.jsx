@@ -38,6 +38,7 @@ import useYoutubeSearch from '../hooks/useYoutubeSearch';
 import { RoomProvider } from '../context/RoomContext';
 import { Status } from '../context/connectionStatus';
 import { ConnectionStrip } from '../components/ConnectionBadge';
+import FullscreenButton from '../components/FullscreenButton';
 import QueueList from '../components/QueueList';
 import NowPlayingPanel from '../components/NowPlayingPanel';
 import YoutubeSearchPanel from '../components/YoutubeSearchPanel';
@@ -74,6 +75,19 @@ export default function RemotePage() {
   const { actions, ready, queue, room: roomData, nowPlaying, guests, guestId } = room;
   const isHost = Boolean(hostToken);
 
+  /**
+   * End-of-song score notice. The server scores every song, YouTube included;
+   * this just surfaces the number on the phone for a few seconds.
+   */
+  const [scoreNotice, setScoreNotice] = useState(null);
+  useEffect(() => {
+    const ended = room.lastSongEnded;
+    if (!ended || ended.score == null) return undefined;
+    setScoreNotice(ended);
+    const timer = setTimeout(() => setScoreNotice(null), 6000);
+    return () => clearTimeout(timer);
+  }, [room.lastSongEnded]);
+
   const persistNickname = useCallback((value) => {
     setNickname(value);
     setStoredNickname(value);
@@ -107,6 +121,13 @@ export default function RemotePage() {
             notice={room.notice}
             onDismiss={room.clearMessages}
           />
+
+          {scoreNotice && (
+            <Alert severity="success" sx={{ mb: 1.5 }} onClose={() => setScoreNotice(null)}>
+              🎤 Score: <strong>{scoreNotice.score}</strong>
+              {scoreNotice.scoreLabel ? ` — ${scoreNotice.scoreLabel}` : ''}
+            </Alert>
+          )}
         </Box>
 
         <Tabs
@@ -163,6 +184,7 @@ export default function RemotePage() {
                 queue={queue}
                 myGuestId={guestId}
                 isHost={isHost}
+                currentItemId={nowPlaying?.queueItemId}
                 onRemove={actions.removeFromQueue}
                 onMoveUp={actions.reorderQueue}
                 emptyHint="The queue is empty — pick a song from the Songbook tab."
@@ -525,13 +547,13 @@ function ControlsTab({ room, isHost }) {
             <Typography variant="body2" sx={{ width: 56 }}>
               Key
             </Typography>
-            <Button size="small" disabled={!midiReady} onClick={run(actions.transpose)(-1)} variant="outlined">
+            <Button size="small" disabled={!midiReady} onClick={() => run(actions.transpose)(-1)} variant="outlined">
               −
             </Button>
             <Typography variant="body2" sx={{ width: 44, textAlign: 'center', fontWeight: 700 }}>
               {nowPlaying?.transpose > 0 ? `+${nowPlaying.transpose}` : (nowPlaying?.transpose ?? 0)}
             </Typography>
-            <Button size="small" disabled={!midiReady} onClick={run(actions.transpose)(1)} variant="outlined">
+            <Button size="small" disabled={!midiReady} onClick={() => run(actions.transpose)(1)} variant="outlined">
               +
             </Button>
             <Typography variant="caption" color="text.disabled">
@@ -565,7 +587,7 @@ function ControlsTab({ room, isHost }) {
               size="small"
               variant={nowPlaying?.melodyGuideOn ? 'contained' : 'outlined'}
               disabled={!midiReady}
-              onClick={run(actions.toggleGuide)(!nowPlaying?.melodyGuideOn)}
+              onClick={() => run(actions.toggleGuide)(!nowPlaying?.melodyGuideOn)}
             >
               {nowPlaying?.melodyGuideOn ? 'Melody on' : 'Melody muted'}
             </Button>
@@ -584,7 +606,7 @@ function ControlsTab({ room, isHost }) {
             key={emoji}
             variant="outlined"
             disabled={!ready}
-            onClick={run(actions.react)(emoji)}
+            onClick={() => run(actions.react)(emoji)}
             sx={{ minWidth: 56, fontSize: 22, px: 1 }}
           >
             {emoji}
@@ -604,7 +626,7 @@ function ControlsTab({ room, isHost }) {
                 size="small"
                 variant="outlined"
                 startIcon={<LockIcon />}
-                onClick={run(actions.lock)(true)}
+                onClick={() => run(actions.lock)(true)}
                 disabled={!ready}
               >
                 Lock room
@@ -613,7 +635,7 @@ function ControlsTab({ room, isHost }) {
                 size="small"
                 variant="outlined"
                 startIcon={<LockOpenIcon />}
-                onClick={run(actions.lock)(false)}
+                onClick={() => run(actions.lock)(false)}
                 disabled={!ready}
               >
                 Unlock
@@ -630,7 +652,7 @@ function ControlsTab({ room, isHost }) {
               <Button
                 size="small"
                 variant="outlined"
-                onClick={run(actions.updateSettings)({ requireApproval: true })}
+                onClick={() => run(actions.updateSettings)({ requireApproval: true })}
                 disabled={!ready}
               >
                 Require approval
@@ -638,7 +660,7 @@ function ControlsTab({ room, isHost }) {
               <Button
                 size="small"
                 variant="outlined"
-                onClick={run(actions.updateSettings)({ requireApproval: false })}
+                onClick={() => run(actions.updateSettings)({ requireApproval: false })}
                 disabled={!ready}
               >
                 Auto-approve
@@ -647,6 +669,17 @@ function ControlsTab({ room, isHost }) {
           </Box>
         </>
       )}
+
+      <Divider sx={{ borderColor: tokens.color.border }} />
+
+      <Box>
+        <Typography variant="overline" color="text.secondary">
+          Display
+        </Typography>
+        <Stack direction="row" spacing={1} sx={{ mt: 1, flexWrap: 'wrap' }}>
+          <FullscreenButton withLabel />
+        </Stack>
+      </Box>
 
       <Typography variant="caption" color="text.disabled">
         Sharing from {publicAppUrl() || 'this device'}

@@ -1,16 +1,17 @@
 import axios from 'axios';
 
+import { getApiBaseUrl } from '../config/serverUrl';
+
 /**
  * One axios instance for the whole app.
  *
- * `VITE_API_URL` stays blank in dev on purpose: the Vite proxy forwards /api
- * to the backend, so the phone only ever talks to the origin that served the
- * page — which is what makes a single QR code work on any device.
+ * The base URL is resolved at request time (not create time) so changing the
+ * server address on the Landing page — required inside the Capacitor APK,
+ * which has no same-origin server — takes effect without a reload dance.
+ * In the browser it stays blank: the Vite proxy forwards /api to the
+ * backend, so the phone only ever talks to the origin that served the page.
  */
-const baseURL = import.meta.env.VITE_API_URL || '';
-
 const http = axios.create({
-  baseURL,
   timeout: 15000,
   headers: { 'Content-Type': 'application/json' },
 });
@@ -42,6 +43,8 @@ export const setAdminToken = (token) => {
 export const getAdminToken = () => adminToken;
 
 http.interceptors.request.use((config) => {
+  const base = getApiBaseUrl();
+  if (base && !/^https?:\/\//i.test(config.url || '')) config.baseURL = base;
   if (hostToken) config.headers['x-host-token'] = hostToken;
   if (adminToken) config.headers.Authorization = `Bearer ${adminToken}`;
   return config;
