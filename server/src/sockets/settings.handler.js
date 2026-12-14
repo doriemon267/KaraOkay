@@ -53,9 +53,11 @@ const assertHost = async (socket, { requireToken = false, token = null } = {}) =
 const handleSettingsUpdate = guard(
   async (socket, { ack, args }) => {
     const payload = args[0] || {};
+    // Ensure payload.hostToken exists to prevent "Cannot read properties of undefined (reading 'hostToken')"
+    const hostToken = payload?.hostToken;
     const { session, room } = await assertHost(socket, {
-      requireToken: Boolean(payload.hostToken),
-      token: payload.hostToken,
+      requireToken: Boolean(hostToken),
+      token: hostToken,
     });
 
     const applied = {};
@@ -91,9 +93,11 @@ const handleSettingsUpdate = guard(
 const handleLockToggle = guard(
   async (socket, { ack, args }) => {
     const payload = args[0] || {};
+    // Ensure payload.hostToken exists to prevent "Cannot read properties of undefined (reading 'hostToken')"
+    const hostToken = payload?.hostToken;
     const { session, room } = await assertHost(socket, {
-      requireToken: Boolean(payload.hostToken),
-      token: payload.hostToken,
+      requireToken: Boolean(hostToken),
+      token: hostToken,
     });
 
     // `locked: undefined` means "flip it" — the button does not have to know state.

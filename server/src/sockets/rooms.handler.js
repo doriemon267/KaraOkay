@@ -149,6 +149,8 @@ const handleRoomJoin = guard(
   async (socket, { ack, args }) => {
     const payload = args[0] || {};
     const { joinCode } = payload;
+    // Ensure payload.hostToken exists to prevent "Cannot read properties of undefined (reading 'hostToken')"
+    const hostToken = payload?.hostToken;
     if (!joinCode) throw socketError(ERR.BAD_ARGUMENT, 'joinCode is required');
 
     const code = String(joinCode).trim().toUpperCase();
@@ -159,7 +161,7 @@ const handleRoomJoin = guard(
       throw socketError(ERR.ROOM_CLOSED, 'This room has been closed');
     }
 
-    const isHost = Boolean(payload.hostToken) && (await verifyHostToken(code, payload.hostToken));
+    const isHost = Boolean(hostToken) && (await verifyHostToken(code, hostToken));
     const side = isHost ? 'host' : 'remote';
 
     // A locked room refuses new guests but never refuses its own TV.
