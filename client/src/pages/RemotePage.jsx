@@ -83,6 +83,12 @@ export default function RemotePage() {
   useEffect(() => {
     const ended = room.lastSongEnded;
     if (!ended || ended.score == null) return undefined;
+    // Only show score notice if song was played for at least 10 seconds
+    // This prevents the score from appearing when the host quickly ends a song
+    // without actually singing/playing it.
+    if (ended.playedSeconds !== undefined && ended.playedSeconds < 10) {
+      return undefined;
+    }
     setScoreNotice(ended);
     const timer = setTimeout(() => setScoreNotice(null), 6000);
     return () => clearTimeout(timer);

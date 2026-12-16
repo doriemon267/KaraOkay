@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Stack, Typography } from '@mui/material';
+import { Box, Stack, Typography, Button } from '@mui/material';
+import PlayCircleOutlineIcon from '@mui/icons-material/PlayCircleOutline';
 
 import useYoutubePlayer from '../hooks/useYoutubePlayer';
 import { formatTime } from '../utils/urls';
@@ -30,6 +31,7 @@ export default function YoutubeStage({
   fullBleed = false,
 }) {
   const [fatal, setFatal] = useState(null);
+  const [awaitingUserPlay, setAwaitingUserPlay] = useState(false);
   // React owns this wrapper only; the YT iframe is mounted into a child we
   // create imperatively, so React never tries to remove a node YT replaced.
   const hostRef = useRef(null);
@@ -72,6 +74,19 @@ export default function YoutubeStage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [player.ready, shouldPlay, videoId, player.play, player.pause]);
 
+  // ── Autoplay block detection ───────────────────────────────────────
+  // Browsers block playVideo() until the user gestures on the page. If the
+  // player is ready, shouldPlay is true, but the player is still not playing,
+  // we show a "Click to Play" overlay instead of leaving the screen black.
+  useEffect(() => {
+    if (!player.ready || !shouldPlay || player.playing) {
+      setAwaitingUserPlay(false);
+      return undefined;
+    }
+    setAwaitingUserPlay(true);
+    return undefined;
+  }, [player.ready, shouldPlay, player.playing]);
+
   // A failed video must not poison the next one when the player is reused.
   useEffect(() => {
     setFatal(null);
@@ -106,6 +121,48 @@ export default function YoutubeStage({
             Skip to the next song from the remote — the queue is unaffected.
           </Typography>
         </Stack>
+      </Frame>
+    );
+  }
+
+  // ── Play overlay (browser autoplay block) ──────────────────────────
+  if (awaitingUserPlay) {
+    return (
+      <Frame fill={fullBleed}>
+        <div ref={hostRef} style={{ width: '100%', height: '100%' }} />
+        <Overlay>
+          <Stack
+            spacing={1}
+            alignItems="center"
+            justifyContent="center"
+            sx={{ height: '100%', textAlign: 'center', px: 3 }}
+          >
+            <PlayCircleOutlineIcon
+              sx={{ fontSize: 64, color: '#fff', mb: 1 }}
+            />
+            <Typography variant="h6" sx={{ color: '#fff', mb: 1 }}>
+              Click to Play
+            </Typography>
+            <Typography
+              variant="body2"
+              color="text.secondary"
+              sx={{ maxWidth: 460 }}
+            >
+              Browsers block autoplay. Tap below to start the song.
+            </Typography>
+            <Button
+              variant="contained"
+              size="large"
+              onClick={() => {
+                player.play?.();
+                setAwaitingUserPlay(false);
+              }}
+              sx={{ px: 4, py: 1.5, fontSize: 18, fontWeight: 700 }}
+            >
+              ▶ Play Song
+            </Button>
+          </Stack>
+        </Overlay>
       </Frame>
     );
   }

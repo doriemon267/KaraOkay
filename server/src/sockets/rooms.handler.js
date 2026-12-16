@@ -170,9 +170,7 @@ const handleRoomJoin = guard(
     }
 
     if (!isHost) {
-      if (room.guests.filter((g) => g.isOnline).length >= env.maxGuestsPerRoom) {
-        throw socketError(ERR.QUEUE_FULL, 'This room is full');
-      }
+      // Guest limit removed - allow unlimited guests
     }
 
     const ch = channels(code);

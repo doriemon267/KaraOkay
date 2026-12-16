@@ -4,9 +4,23 @@ build/
 coverage/
 .env
 .env.local
-.env.*.local
+.env.development.local
+.env.test.local
+.env.production.local
 *.log
 npm-debug.log*
+
+# Client
+client/dist
+client/.env
+client/.env.local
+client/.env.production
+client/.env.production.local
+
+# Server
+server/.env
+server/.env.production
+server/.env.production.local
 
 # Runtime uploads — MIDI charts and SoundFonts are large binaries and
 # are re-uploaded per deployment. Keep the folders, drop the files.
@@ -28,3 +42,9 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+# Server
+server/.env
+server/data/
+server/uploads/
+server/node_modules/

@@ -50,6 +50,12 @@ export default function HostPage() {
   const [scoreCard, setScoreCard] = useState(null);
   useEffect(() => {
     if (!lastSongEnded || lastSongEnded.score == null) return undefined;
+    // Only show score if song was played for at least 10 seconds
+    // This prevents the score from appearing when the host quickly ends a song
+    // without actually singing/playing it.
+    if (lastSongEnded.playedSeconds !== undefined && lastSongEnded.playedSeconds < 10) {
+      return undefined;
+    }
     setScoreCard(lastSongEnded);
     playScoreSound(lastSongEnded.score);
     const timer = setTimeout(() => setScoreCard(null), 6000);

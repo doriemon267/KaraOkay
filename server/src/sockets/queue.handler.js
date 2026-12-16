@@ -119,21 +119,21 @@ const handleQueueAdd = guard(
     const singerName = String(payload.singerName || session.nickname || '').trim();
     if (!singerName) throw socketError(ERR.BAD_ARGUMENT, 'A singer name is required');
 
-    // Per-guest cap. Without it one enthusiastic guest can own the whole night.
-    if (!session.isHost) {
-      const limit = room.settings?.maxQueuePerGuest ?? 5;
-      const mine = await QueueItem.countDocuments({
-        room: room._id,
-        addedByGuestId: session.guestId,
-        status: { $in: ['pending', 'playing'] },
-      });
-      if (mine >= limit) {
-        throw socketError(
-          ERR.GUEST_LIMIT,
-          `You already have ${limit} songs queued — wait for one to play`
-        );
-      }
-    }
+    // Per-guest cap removed - guests can queue unlimited songs
+    // if (!session.isHost) {
+    //   const limit = room.settings?.maxQueuePerGuest ?? 50;
+    //   const mine = await QueueItem.countDocuments({
+    //     room: room._id,
+    //     addedByGuestId: session.guestId,
+    //     status: { $in: ['pending', 'playing'] },
+    //   });
+    //   if (mine >= limit) {
+    //     throw socketError(
+    //       ERR.GUEST_LIMIT,
+    //       `You already have ${limit} songs queued — wait for one to play`
+    //     );
+    //   }
+    // }
 
     const totalQueued = await QueueItem.countDocuments({
       room: room._id,

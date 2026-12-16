@@ -161,10 +161,19 @@ const handleNext = guard(
 const handleReplay = guard(
   async (socket, { ack }) => {
     const { room } = await controlContext(socket);
-    if (!room.nowPlaying?.queueItemId) {
-      throw socketError(ERR.NOTHING_PLAYING, 'Nothing to replay');
+
+    let queueItemId = room.nowPlaying?.queueItemId;
+
+    // Kung wala pang queueItemId (nabuo na ang kanta), kunin ang huling played item mula sa history.
+    if (!queueItemId) {
+      const lastHistory = room.history?.[room.history.length - 1];
+      if (!lastHistory) {
+        throw socketError(ERR.NOTHING_PLAYING, 'Nothing to replay');
+      }
+      queueItemId = lastHistory.songId;
     }
 
+    room.nowPlaying.queueItemId = queueItemId;
     room.nowPlaying.positionSec = 0;
     room.nowPlaying.status = 'playing';
     room.nowPlaying.startedAt = new Date();
@@ -421,6 +430,8 @@ const handleSongEnded = guard(
 
     await current.markPlayed({ score, scoreLabel });
 
+    const playedSeconds = current.playback?.playedSeconds;
+
     room.history.push({
       songId: current.song,
       title: current.songSnapshot?.title,
@@ -428,6 +439,7 @@ const handleSongEnded = guard(
       singerName: current.singerName,
       sungAt: new Date(),
       score,
+      playedSeconds,
     });
     // Keep the setlist bounded — an eight-hour party would otherwise grow it forever.
     if (room.history.length > 200) room.history = room.history.slice(-200);
@@ -446,6 +458,7 @@ const handleSongEnded = guard(
       item: serializeQueueItem(current),
       score,
       scoreLabel,
+      playedSeconds,
       autoAdvance: room.settings?.autoAdvance ?? true,
       gapBetweenSongsSec: gap,
     };
@@ -454,6 +467,7 @@ const handleSongEnded = guard(
       item: serializeQueueItem(current),
       score,
       scoreLabel,
+      playedSeconds,
     });
 
     ok(ack, { ended: true, ...endedPayload });
