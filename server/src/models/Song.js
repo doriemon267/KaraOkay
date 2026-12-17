@@ -1,254 +1,213 @@
 'use strict';
 
-const mongoose = require('mongoose');
-const { SONG_SOURCE, PLAYBACK_ENGINE, DEFAULT_MELODY_TRACK } = require('../config/constants');
+/**
+ * Song model — SQLite facade (Phase 1: MongoDB replacement).
+ * Same static/instance API as the Mongoose version, backed by SQLite.
+ * Nested documents (midi, youtube, trackConfig) are JSON columns.
+ */
+
+const { run, get, all, Query, hydrate, orderSql: orderSqlFrom, buildWhere } = require('../db');
 const { slugify } = require('../utils/slug');
+const { SONG_SOURCE, PLAYBACK_ENGINE } = require('../config/constants');
 
-const { Schema } = mongoose;
+const JSON_COLS = ['midi_json', 'youtube_json', 'track_config_json', 'tags_json'];
+const BOOL_COLS = ['is_active', 'is_featured'];
+/** Filter keys that address a JSON column as a whole (regex search etc.). */
+const FILTER_ALIASES = {
+  tags: 'tags_json', midi: 'midi_json', youtube: 'youtube_json', trackConfig: 'track_config_json',
+};
 
-/**
- * MIDI/KAR sub-document — everything the browser engine (Phase 4) needs to
- * synthesize the track without re-parsing it, plus bookkeeping for uploads.
- */
-const midiSchema = new Schema(
-  {
-    url: { type: String, required: true }, // e.g. /uploads/midi/myway-123.mid
-    originalName: String,
-    fileSize: Number, // bytes
-    checksum: { type: String, index: true }, // sha1 — duplicate detection
-    format: { type: String, enum: ['mid', 'kar', 'midi', 'rmi'], default: 'mid' },
-
-    // Header chunk (MThd)
-    formatType: { type: Number, min: 0, max: 2 }, // 0 single-track, 1 multi, 2 pattern
-    trackCount: Number,
-    ticksPerBeat: Number,
-    durationSec: Number,
-
-    tempoBpm: Number, // first tempo event; the engine reads the full tempo map itself
-    timeSignature: { type: String, default: '4/4' },
-    keySignature: String, // e.g. "C", "Am", "F#"
-
-    // Lyrics (KAR 0x05 text / 0x01 text meta-events)
-    hasLyrics: { type: Boolean, default: false },
-    lyricTrack: Number,
-    lyricLineCount: { type: Number, default: 0 },
-    language: { type: String, default: 'en' },
-    encoding: { type: String, default: 'latin1' }, // KAR files are rarely UTF-8
-  },
-  { _id: false }
-);
-
-/**
- * YouTube sub-document. `videoId` is the only field the player truly needs;
- * the rest is cached search metadata so the queue renders without a re-query.
- */
-const youtubeSchema = new Schema(
-  {
-    videoId: { type: String, required: true, index: true },
-    url: String,
-    thumbnail: String,
-    durationSec: Number,
-    channelTitle: String,
-    viewCount: Number,
-    publishedAt: Date,
-    isLive: { type: Boolean, default: false },
-    searchQuery: String, // the raw query that surfaced it, for analytics
-  },
-  { _id: false }
-);
-
-/**
- * Per-song playback hints. Videoke conventions differ between discs, so the
- * values are data, not constants: the admin can pin the melody channel.
- */
-const trackConfigSchema = new Schema(
-  {
-    melodyTrack: { type: Number, default: DEFAULT_MELODY_TRACK, min: 1, max: 16 },
-    muteTrackOnGuide: { type: Boolean, default: true },
-    drumTrack: { type: Number, default: 10, min: 1, max: 16 },
-    initialTranspose: { type: Number, default: 0, min: -12, max: 12 },
-    initialTempo: { type: Number, default: 1, min: 0.5, max: 1.5 },
-    soundfontId: { type: Schema.Types.ObjectId, ref: 'SoundFont', default: null },
-    trackOverrides: {
-      type: [
-        new Schema(
-          {
-            track: { type: Number, required: true, min: 1, max: 16 },
-            instrument: Number, // General MIDI program 0-127
-            volume: { type: Number, min: 0, max: 127 },
-            pan: { type: Number, min: 0, max: 127 },
-            muted: { type: Boolean, default: false },
-            isMelody: { type: Boolean, default: false },
-          },
-          { _id: false }
-        ),
-      ],
-      default: [],
-    },
-  },
-  { _id: false }
-);
-
-const songSchema = new Schema(
-  {
-    // ── Identity ─────────────────────────────────────────────────────────
-    title: { type: String, required: [true, 'Title is required'], trim: true, maxlength: 200 },
-    titleSlug: { type: String, index: true },
-    artist: { type: String, trim: true, default: 'Unknown Artist', maxlength: 200, index: true },
-    artistSlug: { type: String, index: true },
-
-    /** Classic 5-digit videoke songbook number, e.g. "00101". */
-    songCode: {
-      type: String,
-      trim: true,
-      uppercase: true,
-      match: [/^\d{5}$/, 'Song code must be exactly 5 digits'],
-    },
-
-    // ── Discovery ────────────────────────────────────────────────────────
-    language: { type: String, default: 'en', index: true },
-    genre: { type: String, trim: true, default: 'OPM' },
-    tags: { type: [String], default: [], index: true },
-    album: String,
-    year: Number,
-    coverUrl: String,
-
-    // ── Engine routing ───────────────────────────────────────────────────
-    source: {
-      type: String,
-      enum: Object.values(SONG_SOURCE),
-      default: SONG_SOURCE.LOCAL,
-      index: true,
-    },
-    engine: {
-      type: String,
-      enum: Object.values(PLAYBACK_ENGINE),
-      default: PLAYBACK_ENGINE.MIDI,
-      index: true,
-    },
-
-    midi: { type: midiSchema, default: null },
-    youtube: { type: youtubeSchema, default: null },
-    trackConfig: { type: trackConfigSchema, default: () => ({}) },
-
-    // ── Playback + ranking ───────────────────────────────────────────────
-    durationSec: { type: Number, default: 0, min: 0 },
-    difficulty: { type: String, enum: ['easy', 'medium', 'hard', null], default: null },
-    playCount: { type: Number, default: 0, min: 0 },
-    lastPlayedAt: Date,
-
-    // ── Lifecycle ────────────────────────────────────────────────────────
-    isActive: { type: Boolean, default: true, index: true },
-    isFeatured: { type: Boolean, default: false, index: true },
-    uploadedBy: { type: String, default: 'system' },
-    notes: String,
-  },
-  {
-    timestamps: true,
-    toJSON: { virtuals: true, versionKey: false },
-    toObject: { virtuals: true, versionKey: false },
+const syncDerived = (doc) => {
+  if (doc.title) doc.title_slug = slugify(doc.title);
+  if (doc.artist) doc.artist_slug = slugify(doc.artist);
+  if (doc.source === SONG_SOURCE.YOUTUBE) {
+    doc.engine = PLAYBACK_ENGINE.YOUTUBE;
+    if (!doc.youtube?.videoId) { const e = new Error('A YouTube song requires youtube.videoId'); e.code = 'BAD_ARGUMENT'; throw e; }
+  } else if (doc.source === SONG_SOURCE.LOCAL) {
+    doc.engine = PLAYBACK_ENGINE.MIDI;
+    if (!doc.midi?.url) { const e = new Error('A local song requires midi.url'); e.code = 'BAD_ARGUMENT'; throw e; }
   }
-);
+  return doc;
+};
 
-// ── Indexes ────────────────────────────────────────────────────────────────
-// Uniqueness is scoped to active songs so a re-upload can revive a deleted row.
-songSchema.index(
-  { songCode: 1 },
-  {
-    unique: true,
-    partialFilterExpression: { songCode: { $type: 'string' }, isActive: true },
-    name: 'unique_active_song_code',
+const rowToDoc = (row) => hydrate(row, { jsonCols: JSON_COLS, boolCols: BOOL_COLS });
+
+class Song {
+  constructor(data) { Object.assign(this, data); this.id = this.id || this._id; }
+
+  toJSON() {
+    return { ...this, displayName: this.displayName, streamUrl: this.streamUrl, supportsLyricWipe: this.supportsLyricWipe };
   }
-);
-songSchema.index(
-  { 'youtube.videoId': 1 },
-  {
-    unique: true,
-    partialFilterExpression: { 'youtube.videoId': { $type: 'string' } },
-    name: 'unique_youtube_video',
+  toObject() { return this.toJSON(); }
+
+  get displayName() { return `${this.artist} — ${this.title}`; }
+  get streamUrl() { return this.midi?.url || this.youtube?.url || null; }
+  get supportsLyricWipe() { return this.engine === PLAYBACK_ENGINE.MIDI && Boolean(this.midi?.hasLyrics); }
+
+  static find(filter = {}) {
+    const { sql: whereSql, params: whereParams } = buildWhere(filter, { aliases: FILTER_ALIASES });
+    return new Query(Song, async (sort, skip, limit) => {
+      const order = orderSqlFrom(sort) || 'ORDER BY title_slug ASC, artist_slug ASC';
+      const limitSql = limit != null ? `LIMIT ${Number(limit)}` : '';
+      const offsetSql = skip ? `OFFSET ${Number(skip)}` : '';
+      const rows = await all(`SELECT * FROM songs WHERE ${whereSql} ${order} ${limitSql} ${offsetSql}`, whereParams);
+      return rows.map((r) => new Song(rowToDoc(r)));
+    });
   }
-);
-songSchema.index({ 'midi.checksum': 1 }, { name: 'midi_checksum' });
 
-// Search: title first because it is the most selective, then artist.
-songSchema.index({ titleSlug: 1, artistSlug: 1 }, { name: 'title_artist' });
-songSchema.index(
-  { title: 'text', artist: 'text', tags: 'text', album: 'text' },
-  { name: 'song_text_search', weights: { title: 10, artist: 5, tags: 2, album: 1 } }
-);
-songSchema.index({ playCount: -1 }, { name: 'popular' });
-songSchema.index({ createdAt: -1 }, { name: 'recent' });
+  static async countDocuments(filter = {}) {
+    const { sql: whereSql, params } = buildWhere(filter, { aliases: FILTER_ALIASES });
+    const row = await get(`SELECT COUNT(*) AS cnt FROM songs WHERE ${whereSql}`, params);
+    return row ? Number(row.cnt) : 0;
+  }
 
-// ── Virtuals ───────────────────────────────────────────────────────────────
-songSchema.virtual('displayName').get(function displayName() {
-  return `${this.artist} — ${this.title}`;
-});
+  static findById(id) {
+    return new Query(Song, async () => {
+      const row = await get(`SELECT * FROM songs WHERE id = ?`, [id]);
+      return row ? new Song(rowToDoc(row)) : null;
+    });
+  }
 
-songSchema.virtual('streamUrl').get(function streamUrl() {
-  return this.midi?.url || this.youtube?.url || null;
-});
+  static findOne(filter = {}) {
+    const { sql: whereSql, params } = buildWhere(filter, { aliases: FILTER_ALIASES });
+    return new Query(Song, async () => {
+      const row = await get(`SELECT * FROM songs WHERE ${whereSql} LIMIT 1`, params);
+      return row ? new Song(rowToDoc(row)) : null;
+    });
+  }
 
-/** True when the host screen can render a syllable wipe for this song. */
-songSchema.virtual('supportsLyricWipe').get(function supportsLyricWipe() {
-  return this.engine === PLAYBACK_ENGINE.MIDI && Boolean(this.midi?.hasLyrics);
-});
+  static async create(payload) {
+    const doc = syncDerived({ ...payload });
+    const id = doc._id || doc.id || require('node:crypto').randomUUID();
+    const now = new Date().toISOString();
+    const f = {
+      id,
+      title: doc.title,
+      artist: doc.artist || 'Unknown Artist',
+      title_slug: doc.titleSlug ?? doc.title_slug,
+      artist_slug: doc.artistSlug ?? doc.artist_slug,
+      song_code: doc.songCode ?? doc.song_code,
+      language: doc.language || 'en',
+      genre: doc.genre || 'OPM',
+      tags_json: JSON.stringify(doc.tags || []),
+      album: doc.album,
+      year: doc.year,
+      cover_url: doc.coverUrl ?? doc.cover_url,
+      source: doc.source || SONG_SOURCE.LOCAL,
+      engine: doc.engine || PLAYBACK_ENGINE.MIDI,
+      midi_json: JSON.stringify(doc.midi || null),
+      youtube_json: JSON.stringify(doc.youtube || null),
+      track_config_json: JSON.stringify((doc.trackConfig ?? doc.track_config) || {}),
+      duration_sec: doc.durationSec ?? doc.duration_sec ?? 0,
+      difficulty: doc.difficulty,
+      play_count: doc.playCount ?? doc.play_count ?? 0,
+      last_played_at: doc.lastPlayedAt ?? doc.last_played_at,
+      is_active: (doc.isActive ?? doc.is_active) !== undefined ? ((doc.isActive ?? doc.is_active) ? 1 : 0) : 1,
+      is_featured: (doc.isFeatured ?? doc.is_featured) ? 1 : 0,
+      uploaded_by: doc.uploadedBy ?? doc.uploaded_by ?? 'system',
+      notes: doc.notes,
+      created_at: now,
+      updated_at: now,
+    };
+    const cols = Object.keys(f).join(', ');
+    const ph = Object.values(f).map(() => '?').join(', ');
+    await run(`INSERT INTO songs (${cols}) VALUES (${ph})`, Object.values(f));
+    const row = await get(`SELECT * FROM songs WHERE id = ?`, [id]);
+    return new Song(rowToDoc(row));
+  }
 
-// ── Hooks ──────────────────────────────────────────────────────────────────
-songSchema.pre('validate', function syncDerivedFields(next) {
-  if (this.title) this.titleSlug = slugify(this.title);
-  if (this.artist) this.artistSlug = slugify(this.artist);
-
-  // Keep `engine` consistent with `source` so the queue never routes wrongly.
-  if (this.source === SONG_SOURCE.YOUTUBE) {
-    this.engine = PLAYBACK_ENGINE.YOUTUBE;
-    if (!this.youtube?.videoId) {
-      return next(new Error('A YouTube song requires youtube.videoId'));
+  static async findByIdAndUpdate(id, updates, opts = {}) {
+    const doc = syncDerived({ ...updates });
+    const { snake } = require('../db');
+    const parts = [], vals = [];
+    for (const [k, v] of Object.entries(doc)) {
+      if (k === '_id' || k === 'id') continue;
+      let col, val;
+      if (['midi', 'youtube', 'trackConfig', 'tags'].includes(k)) { col = `${snake(k)}_json`; val = JSON.stringify(v); }
+      else if (k === 'isActive' || k === 'isFeatured') { col = snake(k); val = v ? 1 : 0; }
+      else { col = snake(k); val = v; }
+      parts.push(`${col} = ?`); vals.push(val);
     }
-  } else if (this.source === SONG_SOURCE.LOCAL) {
-    this.engine = PLAYBACK_ENGINE.MIDI;
-    if (!this.midi?.url) {
-      return next(new Error('A local song requires midi.url'));
+    parts.push('updated_at = ?'); vals.push(new Date().toISOString(), id);
+    await run(`UPDATE songs SET ${parts.join(', ')} WHERE id = ?`, vals);
+    if (opts.new !== false) {
+      const row = await get(`SELECT * FROM songs WHERE id = ?`, [id]);
+      return row ? new Song(rowToDoc(row)) : null;
     }
+    return null;
   }
-  return next();
-});
 
-// ── Statics ────────────────────────────────────────────────────────────────
-songSchema.statics.findByCode = function findByCode(code) {
-  return this.findOne({ songCode: String(code).trim().toUpperCase(), isActive: true });
-};
+  static async distinct(field, filter = {}) {
+    const { sql: whereSql, params } = buildWhere(filter, { aliases: FILTER_ALIASES });
+    const colMap = { genre: 'genre', language: 'language', artist: 'artist' };
+    const col = colMap[field] || field;
+    const rows = await all(`SELECT DISTINCT ${col} AS val FROM songs WHERE ${whereSql} AND ${col} IS NOT NULL`, params);
+    return rows.map((r) => r.val);
+  }
 
-songSchema.statics.findByVideoId = function findByVideoId(videoId) {
-  return this.findOne({ 'youtube.videoId': videoId, isActive: true });
-};
+  static async insertMany(docs) { return Promise.all(docs.map((d) => Song.create(d))); }
 
-songSchema.statics.bumpPlayCount = function bumpPlayCount(songId) {
-  return this.findByIdAndUpdate(
-    songId,
-    { $inc: { playCount: 1 }, $set: { lastPlayedAt: new Date() } },
-    { new: true }
-  );
-};
+  static findByCode(code) { return Song.findOne({ songCode: String(code).trim().padStart(5, '0'), isActive: true }); }
 
-// ── Methods ────────────────────────────────────────────────────────────────
-songSchema.methods.toQueueSnapshot = function toQueueSnapshot() {
-  return {
-    songId: this._id,
-    title: this.title,
-    artist: this.artist,
-    songCode: this.songCode,
-    engine: this.engine,
-    durationSec: this.durationSec,
-    youtubeVideoId: this.youtube?.videoId || null,
-    midiUrl: this.midi?.url || null,
-    hasLyrics: Boolean(this.midi?.hasLyrics),
-    coverUrl: this.coverUrl || this.youtube?.thumbnail || null,
-  };
-};
+  static findByVideoId(videoId) { return Song.findOne({ 'youtube.videoId': videoId, isActive: true }); }
 
-songSchema.methods.softDelete = function softDelete() {
-  this.isActive = false;
-  return this.save();
-};
+  static async bumpPlayCount(songId) {
+    const now = new Date().toISOString();
+    await run(`UPDATE songs SET play_count = play_count + 1, last_played_at = ?, updated_at = ? WHERE id = ?`, [now, now, songId]);
+  }
 
-module.exports = mongoose.models.Song || mongoose.model('Song', songSchema);
+  async save() {
+    const now = new Date().toISOString();
+    const f = {
+      title: this.title,
+      artist: this.artist,
+      title_slug: this.titleSlug ?? this.title_slug,
+      artist_slug: this.artistSlug ?? this.artist_slug,
+      song_code: this.songCode ?? this.song_code,
+      language: this.language,
+      genre: this.genre,
+      tags_json: JSON.stringify(this.tags || []),
+      album: this.album,
+      year: this.year,
+      cover_url: this.coverUrl ?? this.cover_url,
+      source: this.source,
+      engine: this.engine,
+      midi_json: JSON.stringify(this.midi || null),
+      youtube_json: JSON.stringify(this.youtube || null),
+      track_config_json: JSON.stringify((this.trackConfig ?? this.track_config) || {}),
+      duration_sec: this.durationSec ?? this.duration_sec,
+      difficulty: this.difficulty,
+      play_count: this.playCount ?? this.play_count,
+      last_played_at: this.lastPlayedAt ?? this.last_played_at,
+      is_active: (this.isActive ?? this.is_active) ? 1 : 0,
+      is_featured: (this.isFeatured ?? this.is_featured) ? 1 : 0,
+      uploaded_by: this.uploadedBy ?? this.uploaded_by,
+      notes: this.notes,
+      updated_at: now,
+    };
+    const parts = [], vals = [];
+    for (const [k, v] of Object.entries(f)) { parts.push(`${k} = ?`); vals.push(v); }
+    vals.push(this.id || this._id);
+    await run(`UPDATE songs SET ${parts.join(', ')} WHERE id = ?`, vals);
+    return this;
+  }
+
+  softDelete() { this.isActive = false; this.is_active = false; return this.save(); }
+
+  toQueueSnapshot() {
+    return {
+      songId: this.id || this._id,
+      title: this.title,
+      artist: this.artist,
+      songCode: this.songCode ?? this.song_code,
+      engine: this.engine,
+      durationSec: this.durationSec ?? this.duration_sec,
+      youtubeVideoId: this.youtube?.videoId || null,
+      midiUrl: this.midi?.url || null,
+      hasLyrics: Boolean(this.midi?.hasLyrics),
+      coverUrl: this.coverUrl ?? this.cover_url ?? this.youtube?.thumbnail ?? null,
+    };
+  }
+}
+
+module.exports = Song;

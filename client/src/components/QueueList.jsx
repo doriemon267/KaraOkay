@@ -20,6 +20,11 @@ export default function QueueList({
   onMoveUp,
   busy = false,
   emptyHint = 'The queue is empty — be the first to sing.',
+  // The one item the server says is on stage (Room.nowPlaying.queueItemId).
+  // Per-row status can go stale or, after a race, hold two `playing` rows at
+  // once; nowPlaying is the single authority, so the "On stage" badge follows
+  // it rather than trusting each item's own status.
+  currentItemId = null,
 }) {
   const active = queue.filter((q) => q.status === 'pending' || q.status === 'playing');
 
@@ -48,7 +53,9 @@ export default function QueueList({
     <Stack spacing={1}>
       {active.map((item, index) => {
         const isMine = Boolean(myGuestId) && item.addedByGuestId === myGuestId;
-        const isPlaying = item.status === 'playing';
+        // Prefer the authoritative current item; fall back to the row's own
+        // status when the parent has no nowPlaying (e.g. an idle room).
+        const isPlaying = currentItemId ? item.id === currentItemId : item.status === 'playing';
 
         // Mirrors the server's rules so the UI never offers an action that
         // would be refused: a guest may pull their own waiting song, the host
@@ -64,6 +71,7 @@ export default function QueueList({
               item={item}
               index={index}
               isHost={isHost}
+              isPlaying={isPlaying}
               canRemove={canRemove}
               canReorder={canReorder}
               onRemove={() => onRemove?.(item.id)}

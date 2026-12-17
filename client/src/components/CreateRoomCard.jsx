@@ -36,14 +36,27 @@ export default function CreateRoomCard() {
     setBusy(true);
     setError(null);
     try {
-      const { data } = await roomsApi.create({
+      const body = await roomsApi.create({
         name,
         hostName: hostName || 'Host',
         isPublic,
         settings: { requireApproval },
       });
-      setHostToken(data.hostToken);
-      navigate(`/host/${data.room.joinCode}`);
+      // The server answers with { success, data: { room, hostToken, urls } }.
+      // If `data` is missing the request never reached the API (inside the
+      // APK this happens when no server address is set: the WebView answers
+      // with its own HTML), so read it defensively instead of crashing on
+      // `undefined.hostToken`.
+      const data = body?.data;
+      const hostToken = data?.hostToken;
+      const joinCode = data?.room?.joinCode;
+      if (!hostToken || !joinCode) {
+        throw new Error(
+          'The server did not return a room. Set the Host PC address under "Server address" in the Join card, then try again.'
+        );
+      }
+      setHostToken(hostToken);
+      navigate(`/host/${joinCode}`);
     } catch (err) {
       setError(err.message);
     } finally {

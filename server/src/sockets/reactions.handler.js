@@ -13,7 +13,7 @@ const QueueItem = require('../models/QueueItem');
 const { SERVER_EVENTS, channels } = require('./events');
 const roomStore = require('./roomStore');
 const roomCache = require('./roomCache');
-const { sessionFor, ioOf } = require('./rooms.handler');
+const { sessionFor, ioOf, broadcastToRoom } = require('./rooms.handler');
 const { ERR, ok, socketError, guard } = require('./ack');
 
 const ALLOWED = ['👏', '🔥', '❤️', '😂', '🎉', '😮', '💯', '🎤', '👑', '🎶'];
@@ -82,7 +82,7 @@ const handleReactionSend = guard(
       at: Date.now(),
     };
 
-    ioOf(socket).to(channels(session.joinCode).room).emit(SERVER_EVENTS.REACTION_BROADCAST, frame);
+    broadcastToRoom(ioOf(socket), channels(session.joinCode).room, SERVER_EVENTS.REACTION_BROADCAST, frame);
     return ok(ack, { id: frame.id });
   },
   { label: 'reaction:send' }

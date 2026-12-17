@@ -1,4 +1,4 @@
-# KaraOkay — Web-Based Karaoke Application
+# KaraoQueue — Web-Based Karaoke Application
 
 A production-ready web karaoke platform inspired by **KaraOkay / SongHub**: a TV **Host Screen** renders
 the stage player while guests join from their phones via **QR code** and queue songs remotely in real time.
@@ -16,9 +16,9 @@ Two playback engines behind one stage:
 
 ```
 karaoke/
-├── docker-compose.yml          # Mongo + server + client (one-command dev stack)
+├── docker-compose.yml          # server + client (one-command dev stack, SQLite)
 ├── README.md
-├── server/                     # Node + Express + Socket.IO + MongoDB
+├── server/                     # Node + Express + Socket.IO + SQLite (node:sqlite)
 │   ├── package.json
 │   ├── .env.example
 │   ├── uploads/                # multer destinations (git-ignored)
@@ -30,7 +30,7 @@ karaoke/
 │       ├── app.js              # middleware, routes, error handling
 │       ├── config/
 │       │   ├── env.js          # validated environment config
-│       │   ├── db.js           # mongoose connection w/ retry
+│       │   ├── db.js           # SQLite connection (node:sqlite)
 │       │   └── constants.js    # enums + defaults shared across modules
 │       ├── models/
 │       │   ├── Song.js
@@ -107,13 +107,30 @@ docker-compose up
 
 ---
 
+## APK (Capacitor remote)
+
+The phone remote is also wrapped as an Android app (`client/android/`):
+
+```bash
+cd client
+npm run cap:sync     # build web + sync into android/
+npx cap open android # Android Studio → Build APK (needs Android SDK + JDK 17)
+```
+
+In the APK, open **Server address** on the join card and enter the host
+PC address shown on the TV (e.g. `http://192.168.1.5:5000`). It is saved
+per-device in localStorage; the browser version keeps working unchanged.
+
+---
+
 ## Phase status
 
-- [x] **Phase 1 — Scaffolding, dependency manifests, Mongoose models, upload pipeline**
-- [ ] Phase 2 — Socket.IO room + queue system
-- [ ] Phase 3 — YouTube karaoke integration
-- [ ] Phase 4 — MIDI/KAR synthesizer + lyric wipe engine
-- [ ] Phase 5 — Videoke polish + scoring
+- [x] **Phase 1 — Scaffolding, dependency manifests, SQLite models, upload pipeline** (MongoDB replaced by local SQLite via Node's built-in `node:sqlite`)
+- [x] **Phase 2 — Desktop host** (`desktop/` Electron app: embedded server, tray, portable exe config)
+- [x] **Phase 3 — Remote APK project** (`client/android/` Capacitor; needs Android Studio + JDK 17 to compile the APK binary)
+- [ ] Phase 4 — YouTube karaoke integration
+- [ ] Phase 5 — MIDI/KAR synthesizer + lyric wipe engine
+- [ ] Phase 6 — Videoke polish + scoring
 
 ### Phase 1 API surface (live now)
 
@@ -157,4 +174,4 @@ docker-compose up
    `trackOverrides`) so the Phase 4 engine can mute the lead melody without re-parsing.
 6. **Songs are soft-deleted** (`isActive`) so a deleted song in an existing queue doesn't 500 the
    host screen mid-party.
-# KaraOkay
+# KaraoQueue

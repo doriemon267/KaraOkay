@@ -3,6 +3,7 @@ import { Navigate, Route, Routes } from 'react-router-dom';
 import LandingPage from './pages/LandingPage';
 import HostPage from './pages/HostPage';
 import RemotePage from './pages/RemotePage';
+import AdminPage from './pages/AdminPage';
 import NotFoundPage from './pages/NotFoundPage';
 
 /**
@@ -21,6 +22,7 @@ export default function App() {
       <Route path="/host/:roomCode" element={<HostPage />} />
       <Route path="/remote" element={<Navigate to="/" replace />} />
       <Route path="/remote/:roomCode" element={<RemotePage />} />
+      <Route path="/admin" element={<AdminPage />} />
       <Route path="*" element={<NotFoundPage />} />
     </Routes>
   );

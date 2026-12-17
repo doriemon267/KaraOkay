@@ -6,8 +6,9 @@ const controller = require('../controllers/youtube.controller');
 const router = express.Router();
 
 /**
- * Phase 3 fills in the two 501 stubs. `parse` is already live because pasting a
- * YouTube link is a pure string operation and has no external dependency.
+ * Search and metadata now hit yt-search. `parse` stays a pure string
+ * operation so the client can resolve a pasted link without a network round
+ * trip to YouTube first.
  */
 router.get('/search', controller.searchYouTube);
 router.get('/parse', controller.parseYouTubeUrl);

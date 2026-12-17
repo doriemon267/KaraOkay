@@ -191,9 +191,6 @@ const joinRoom = asyncHandler(async (req, res_) => {
   if (room.status === ROOM_STATUS.LOCKED) {
     throw ApiError.forbidden('This room is locked by the host', { code: 'ROOM_LOCKED' });
   }
-  if (room.guestCount >= env.maxGuestsPerRoom) {
-    throw ApiError.forbidden('This room is full', { code: 'ROOM_FULL' });
-  }
 
   const nickname = String(req.body?.nickname || '').trim();
   if (!nickname) throw ApiError.badRequest('A nickname is required', { code: 'NICKNAME_REQUIRED' });

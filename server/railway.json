@@ -1,0 +1,16 @@
+{
+  "build": {
+    "builder": "NIXPACKS",
+    "buildCommand": "npm install",
+    "startCommand": "node index.js",
+    "healthcheckPath": "/api/songs",
+    "healthcheckTimeout": 100,
+    "healthcheckInterval": 30
+  },
+  "deploy": {
+    "startCommand": "node index.js",
+    "healthcheckPath": "/api/songs",
+    "healthcheckTimeout": 100,
+    "healthcheckInterval": 30
+  }
+}

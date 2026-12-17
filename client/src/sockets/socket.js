@@ -1,5 +1,7 @@
 import { io } from 'socket.io-client';
 
+import { getSocketBaseUrl } from '../config/serverUrl';
+
 /**
  * Socket.IO client factory.
  *
@@ -10,10 +12,11 @@ import { io } from 'socket.io-client';
  * and the server decides whether the socket is the host by checking the
  * hostToken it carried. The namespace is only a hint about which kind of screen
  * this is, never a claim of authority.
+ *
+ * The base URL is resolved lazily (on each connect) so the Capacitor APK —
+ * which serves the app from capacitor://localhost and must reach the host PC
+ * at e.g. http://192.168.1.5:5000 — picks up the user's saved server address.
  */
-
-const URL = import.meta.env.VITE_SOCKET_URL || undefined; // undefined = same origin
-
 const COMMON = {
   transports: ['websocket', 'polling'],
   reconnection: true,
@@ -27,7 +30,10 @@ const COMMON = {
 
 const sockets = { host: null, remote: null, shared: null };
 
-const create = (path) => io(URL ? `${URL}${path}` : path, { ...COMMON });
+const create = (path) => {
+  const base = getSocketBaseUrl();
+  return io(base ? `${base}${path}` : path, { ...COMMON });
+};
 
 export const connectHostSocket = () => {
   if (!sockets.host) sockets.host = create('/host');
@@ -42,7 +48,7 @@ export const connectRemoteSocket = () => {
 };
 
 export const connectSharedSocket = () => {
-  if (!sockets.shared) sockets.shared = io(URL, { ...COMMON });
+  if (!sockets.shared) sockets.shared = create('');
   if (!sockets.shared.connected) sockets.shared.connect();
   return sockets.shared;
 };

@@ -1,5 +1,5 @@
 /*
- * KaraOkay design tokens — a dark "videoke stage" palette.
+ * KaraoQueue design tokens — a dark "videoke stage" palette.
  *
  * The stage is dark so bright lyric text reads from across a room, and the
  * accents come from neon signage: magenta key light, cyan rim light.

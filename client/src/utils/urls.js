@@ -1,11 +1,17 @@
+import { getApiBaseUrl } from '../config/serverUrl';
+
 /**
  * Builds the QR payload from config, with a localhost fallback that keeps the
  * host screen usable before the LAN IP is configured (the code still displays;
  * it just will not scan from a phone until VITE_PUBLIC_APP_URL is set).
+ *
+ * Inside the Capacitor APK there is no meaningful window.location.origin
+ * (capacitor://localhost), so a stored server address wins when present.
  */
 const trimSlash = (s) => String(s || '').replace(/\/+$/, '');
 
 export const publicAppUrl = () =>
+  trimSlash(getApiBaseUrl()) ||
   trimSlash(import.meta.env.VITE_PUBLIC_APP_URL) ||
   (typeof window !== 'undefined' ? window.location.origin : '');
 

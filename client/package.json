@@ -3,14 +3,19 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "React (Vite) frontend for KaraOkay — host screen + mobile remote",
+  "description": "React (Vite) frontend for KaraoQueue — host screen + mobile remote",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:apk-web": "vite build",
+    "cap:sync": "npm run build && cap sync android",
     "preview": "vite preview",
     "lint": "eslint src --ext .js,.jsx"
   },
   "dependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/cli": "^9.2.0",
+    "@capacitor/core": "^9.2.0",
     "@emotion/react": "^11.13.0",
     "@emotion/styled": "^11.13.0",
     "@mui/icons-material": "^5.16.7",

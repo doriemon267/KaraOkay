@@ -1,8 +1,7 @@
 'use strict';
 
 /**
- * Model barrel — importing this file registers every schema exactly once,
- * which matters for `ref` lookups during populate().
+ * Model barrel — importing this file loads every model exactly once.
  */
 const Song = require('./Song');
 const Room = require('./Room');

@@ -5,15 +5,27 @@ import {
   Button,
   Card,
   CardContent,
+  Collapse,
+  IconButton,
   Stack,
   TextField,
   Typography,
 } from '@mui/material';
 import PhoneIphoneIcon from '@mui/icons-material/PhoneIphone';
 import LoginIcon from '@mui/icons-material/Login';
+import SettingsIcon from '@mui/icons-material/Settings';
+import ExpandLessIcon from '@mui/icons-material/ExpandLess';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 
 import { roomsApi } from '../api/http';
 import tokens from '../styles/tokens';
+import {
+  getStoredServerUrl,
+  setStoredServerUrl,
+  normalizeServerUrl,
+  isNativeApp,
+} from '../config/serverUrl';
+import { disconnectAll } from '../sockets/socket';
 
 /**
  * Guest entry. Two ways in, exactly like standing in front of a videoke
@@ -26,6 +38,20 @@ export default function JoinRoomCard() {
   const [nickname, setNickname] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  // Server address: required in the APK (no same-origin server), optional in
+  // the browser. Shown expanded in native app, collapsed otherwise.
+  const [serverUrl, setServerUrl] = useState(() => getStoredServerUrl());
+  const [showServer, setShowServer] = useState(() => isNativeApp() || Boolean(getStoredServerUrl()));
+
+  const applyServerUrl = () => {
+    const clean = normalizeServerUrl(serverUrl);
+    setStoredServerUrl(clean);
+    setServerUrl(clean);
+    // Any live socket points at the old address; drop it so the remote page
+    // reconnects to the new one.
+    disconnectAll();
+    return clean;
+  };
 
   const submit = async (event) => {
     event.preventDefault();
@@ -34,6 +60,7 @@ export default function JoinRoomCard() {
       setError('Enter the room code shown on the TV.');
       return;
     }
+    applyServerUrl();
     setBusy(true);
     setError(null);
     try {
@@ -43,7 +70,13 @@ export default function JoinRoomCard() {
       const params = nickname ? `?nickname=${encodeURIComponent(nickname)}` : '';
       navigate(`/remote/${code}${params}`);
     } catch (err) {
-      setError(err.code === 'ROOM_NOT_FOUND' ? 'That room code is not active.' : err.message);
+      setError(
+        err.code === 'ROOM_NOT_FOUND'
+          ? 'That room code is not active.'
+          : err.code === 'NETWORK_ERROR'
+            ? 'Cannot reach the server — check the server address (tap ⚙) and that both devices share Wi-Fi.'
+            : err.message
+      );
     } finally {
       setBusy(false);
     }
@@ -90,6 +123,42 @@ export default function JoinRoomCard() {
             placeholder="What should the TV call you?"
             fullWidth
           />
+
+          <Stack direction="row" alignItems="center" spacing={0.5}>
+            <Button
+              size="small"
+              color="secondary"
+              startIcon={<SettingsIcon fontSize="small" />}
+              endIcon={showServer ? <ExpandLessIcon /> : <ExpandMoreIcon />}
+              onClick={() => setShowServer((v) => !v)}
+              sx={{ textTransform: 'none' }}
+            >
+              Server address
+            </Button>
+            {serverUrl && (
+              <Typography variant="caption" color="text.secondary" noWrap>
+                {serverUrl}
+              </Typography>
+            )}
+          </Stack>
+          <Collapse in={showServer}>
+            <Stack spacing={1}>
+              <TextField
+                label="Host PC address"
+                value={serverUrl}
+                onChange={(e) => setServerUrl(e.target.value)}
+                onBlur={() => {
+                  const clean = normalizeServerUrl(serverUrl);
+                  setServerUrl(clean);
+                  setStoredServerUrl(clean);
+                }}
+                placeholder="http://192.168.1.5:5000"
+                inputProps={{ inputMode: 'url', autoCapitalize: 'off', autoCorrect: 'off' }}
+                helperText="Leave blank only if this page was opened from the host PC itself. In the app, enter the address shown on the TV/QR."
+                fullWidth
+              />
+            </Stack>
+          </Collapse>
 
           {error && <Alert severity="error">{error}</Alert>}
 

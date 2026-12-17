@@ -1,4 +1,5 @@
 import { Box, Stack, Typography } from '@mui/material';
+import { Link as RouterLink } from 'react-router-dom';
 import MicIcon from '@mui/icons-material/Mic';
 import QrCode2Icon from '@mui/icons-material/QrCode2';
 import QueueMusicIcon from '@mui/icons-material/QueueMusic';
@@ -33,12 +34,11 @@ export default function LandingPage() {
         <Stack direction="row" spacing={1.5} alignItems="center">
           <MicIcon sx={{ fontSize: 44, color: tokens.color.primary }} />
           <Typography variant="h2" component="h1">
-            KaraOkay
+            KaraoQueue
           </Typography>
         </Stack>
         <Typography variant="body1" color="text.secondary" sx={{ maxWidth: 620 }}>
-          Put the TV on the big screen, let everyone scan the code, and run the whole night from
-          their phones — YouTube karaoke and MIDI/KAR videoke in one queue.
+          YouTube karaoke and MIDI/KAR in one live queue.
         </Typography>
       </Stack>
 
@@ -61,8 +61,13 @@ export default function LandingPage() {
         <Feature icon={<GraphicEqIcon />} label="Pitch · tempo · lyric wipe" />
       </Stack>
 
-      <Typography variant="caption" color="text.disabled" sx={{ mt: 6 }}>
-        Phase 1 of 5 — scaffolding, data models and the upload pipeline are live.
+      <Typography
+        component={RouterLink}
+        to="/admin"
+        variant="caption"
+        sx={{ mt: 5, color: tokens.color.textDim, textDecoration: 'none', '&:hover': { color: tokens.color.primary } }}
+      >
+        Admin · manage songs &amp; SoundFonts
       </Typography>
     </Box>
   );

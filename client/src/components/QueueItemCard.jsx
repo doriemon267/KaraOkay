@@ -28,6 +28,7 @@ export default function QueueItemCard({
   item,
   index,
   isHost = false,
+  isPlaying: isPlayingProp,
   canRemove = false,
   canReorder = false,
   onRemove,
@@ -38,8 +39,10 @@ export default function QueueItemCard({
   onDrop,
   compact = false,
 }) {
-  const style = STATUS_STYLE[item.status] || STATUS_STYLE.pending;
-  const isPlaying = item.status === 'playing';
+  // The parent may pass the authoritative "on stage" flag (from
+  // nowPlaying.queueItemId); otherwise fall back to this row's own status.
+  const isPlaying = isPlayingProp !== undefined ? isPlayingProp : item.status === 'playing';
+  const style = isPlaying ? STATUS_STYLE.playing : STATUS_STYLE[item.status] || STATUS_STYLE.pending;
   const awaitingApproval = item.approved === false;
 
   return (

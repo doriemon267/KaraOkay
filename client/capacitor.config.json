@@ -1,0 +1,12 @@
+{
+  "appId": "com.karaoke.remote",
+  "appName": "KaraoQueue Remote",
+  "webDir": "dist",
+  "server": {
+    "cleartext": true,
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}

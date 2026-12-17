@@ -1,55 +1,55 @@
 'use strict';
 
-const mongoose = require('mongoose');
+/**
+ * SQLite connection for KaraoQueue (Phase 1: MongoDB replacement).
+ *
+ * Keeps the same exported function names (`connectDB`, `disconnectDB`,
+ * `isDbReady`) so the rest of the app doesn't know the difference.
+ * Uses Node's built-in `node:sqlite` — zero native dependencies.
+ */
+
+const path = require('node:path');
+const { open, close, isOpen } = require('../db');
+
 const env = require('./env');
 
-mongoose.set('strictQuery', true);
-
-let listenersBound = false;
-
-const bindListeners = () => {
-  if (listenersBound) return;
-  listenersBound = true;
-
-  const conn = mongoose.connection;
-  conn.on('connected', () => console.log(`[db] connected → ${conn.name}`));
-  conn.on('disconnected', () => console.warn('[db] disconnected'));
-  conn.on('reconnected', () => console.log('[db] reconnected'));
-  conn.on('error', (err) => console.error('[db] error:', err.message));
-};
+let connected = false;
 
 /**
- * Connect with exponential backoff. A karaoke box at a party is often started
- * before Mongo finishes booting, so a few retries save a manual restart.
+ * Open the SQLite database. `DB_FILE` may be absolute (Electron sets it
+ * inside userData); relative paths resolve against cwd as before.
  */
 const connectDB = async ({ retries = 5, delayMs = 1500 } = {}) => {
-  bindListeners();
+  if (isOpen()) return;
 
+  const dbPath = path.isAbsolute(env.dbFile || '')
+    ? env.dbFile
+    : path.resolve(process.cwd(), env.dbFile || 'data/karaoke.db');
+
+  let lastErr = null;
   for (let attempt = 1; attempt <= retries; attempt += 1) {
     try {
-      await mongoose.connect(env.mongoUri, {
-        maxPoolSize: env.mongoMaxPool,
-        serverSelectionTimeoutMS: 8000,
-        autoIndex: !env.isProd, // build indexes in dev; use migrations in prod
-      });
-      return mongoose.connection;
+      open(dbPath);
+      connected = true;
+      console.log(`[db] sqlite connected → ${dbPath}`);
+      return;
     } catch (err) {
-      const last = attempt === retries;
-      console.error(
-        `[db] connection attempt ${attempt}/${retries} failed: ${err.message}`
-      );
-      if (last) throw err;
-      await new Promise((r) => setTimeout(r, delayMs * attempt));
+      lastErr = err;
+      console.error(`[db] connection attempt ${attempt}/${retries} failed: ${err.message}`);
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, delayMs * attempt));
+      }
     }
   }
-  return mongoose.connection;
+  throw lastErr;
 };
 
 const disconnectDB = async () => {
-  await mongoose.connection.close(false);
-  console.log('[db] connection closed');
+  close();
+  connected = false;
+  console.log('[db] sqlite connection closed');
 };
 
-const isDbReady = () => mongoose.connection.readyState === 1;
+const isDbReady = () => connected && isOpen();
 
-module.exports = { connectDB, disconnectDB, isDbReady, mongoose };
+module.exports = { connectDB, disconnectDB, isDbReady };

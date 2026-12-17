@@ -1,5 +1,6 @@
 'use strict';
 
+const path = require('node:path');
 require('dotenv').config();
 
 /**
@@ -29,11 +30,20 @@ const env = {
   isProd,
   port: int(process.env.PORT, 5000),
 
-  mongoUri: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/karaoke',
-  mongoMaxPool: int(process.env.MONGO_MAX_POOL, 10),
+  // SQLite database file (relative to cwd, or absolute).
+  dbFile: process.env.DB_FILE || 'data/karaoke.db',
+
+  // Bind address. 0.0.0.0 so phones on the same Wi-Fi can join.
+  host: process.env.HOST || '0.0.0.0',
+
+  // Built client directory. Electron sets this to the packaged dist;
+  // defaults preserve the dev/prod repo layout.
+  clientDist: process.env.CLIENT_DIST || path.resolve(process.cwd(), '../client/dist'),
 
   clientOrigins: list(process.env.CLIENT_ORIGIN, ['http://localhost:5173']),
-  publicClientUrl: process.env.PUBLIC_CLIENT_URL || 'http://localhost:5173',
+
+  // Base URL phones use to join (QR payload). Falls back to first origin.
+  publicClientUrl: process.env.PUBLIC_CLIENT_URL || list(process.env.CLIENT_ORIGIN, ['http://localhost:5173'])[0],
 
   jwtSecret: process.env.JWT_SECRET || 'dev-only-insecure-secret',
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
